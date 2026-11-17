@@ -1,0 +1,70 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments and local tooling
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+coverage.xml
+.coverage
+htmlcov/
+
+# Generated local certificates and runtime files
+mobile_mocap/_certs/
+*.pem
+*.key
+*.log
+
+# Blender files, backups, and generated output
+*.blend
+*.blend1
+*.blend2
+*.blend3
+*.blend4
+*.blend5
+*.blend@
+blender_crash.txt
+*.abc
+*.fbx
+*.glb
+*.gltf
+*.obj
+*.stl
+*.usd
+*.usda
+*.usdc
+*.exr
+*.png
+*.jpg
+*.jpeg
+*.tga
+*.mov
+*.mp4
+
+# Build and packaged release output
+build/
+dist/
+*.zip
+*.tar
+*.tar.gz
+*.whl
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo

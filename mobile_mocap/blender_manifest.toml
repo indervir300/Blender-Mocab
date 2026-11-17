@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "mobile_mocap"
+version = "1.0.0"
+name = "X-Ray Rigify Mocap Studio (Mobile Live Tracker)"
+tagline = "Suitless full-body, 21-point hand & 52-blendshape face mocap from your phone into Rigify"
+maintainer = "X-Ray Mocap Studio"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+[permissions]
+network = "Serve the mobile camera tracker web app and receive live WebSocket motion frames on your local Wi-Fi"
+files = "Save self-signed local HTTPS certificate for mobile browser camera access"
