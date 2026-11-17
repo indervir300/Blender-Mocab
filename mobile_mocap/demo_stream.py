@@ -29,9 +29,11 @@ def make_demo_frame(t=None):
     set_pt(23, *rot_y(0.11, 0.0, 0.0))
     set_pt(24, *rot_y(-0.11, 0.0, 0.0))
 
-    # Shoulders (11=L, 12=R)
-    set_pt(11, *rot_y(0.19 + sway * 0.2, -0.46, 0.0))
-    set_pt(12, *rot_y(-0.19 + sway * 0.2, -0.46, 0.0))
+    # Shoulders (11=L, 12=R) — twist slightly more than hips + side lean so spine_fk.001..003 visibly bend & twist
+    sh_turn = turn * 1.45 + 0.18 * math.cos(t * 1.3)
+    sct, sst = math.cos(sh_turn), math.sin(sh_turn)
+    set_pt(11, 0.19 * sct + sway * 0.25, -0.46 + 0.04 * sway, -0.19 * sst)
+    set_pt(12, -0.19 * sct + sway * 0.25, -0.46 - 0.04 * sway, 0.19 * sst)
 
     # Head / Ears / Nose
     nod = 0.14 * math.sin(t * 1.8)

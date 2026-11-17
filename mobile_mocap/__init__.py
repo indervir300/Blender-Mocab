@@ -1,4 +1,4 @@
-"""X-Ray Rigify Mocap Studio — Blender Add-on / Extension.
+"""X-Ray Rigify Mocap Studio — Blender Add-on / Extension (v2).
 
 Turns any smartphone (or laptop webcam) into a wireless, suit-free full-body +
 21-point dual-hand + 52-blendshape facial motion capture studio that streams live
@@ -8,10 +8,10 @@ into a Blender Rigify character over Wi-Fi.
 bl_info = {
     "name": "X-Ray Rigify Mocap Studio (Mobile Live Tracker)",
     "author": "X-Ray Mocap Studio",
-    "version": (1, 0, 0),
+    "version": (2, 0, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > Mocap",
-    "description": "Suitless full-body, 21-point hand & 52-blendshape facial motion capture from your mobile browser directly onto a Rigify rig.",
+    "description": "Suitless Full-Body, Upper-Body, 21-point Hand & 52-blendshape Facial motion capture from your mobile browser directly onto a Rigify rig.",
     "category": "Animation",
 }
 
@@ -46,8 +46,35 @@ def _update_status_payload(scene):
         "rec": bool(cfg.recording),
         "frame": int(scene.frame_current),
         "rig": cfg.target_rig.name if cfg.target_rig else "",
+        "mode": cfg.tracking_mode,
         "fps": round(_BUS.live_rate(), 1),
     }
+
+
+def _on_mode_updated(self, context):
+    """Synchronize sub-channel checkboxes when the user picks a Capture Mode preset."""
+    m = self.tracking_mode
+    if m == "FULL":
+        self.track_body = True
+        self.upper_body_only = False
+        self.track_hands = True
+        self.track_face = True
+    elif m == "UPPER":
+        self.track_body = True
+        self.upper_body_only = True
+        self.root_motion = False
+        self.track_hands = True
+        self.track_face = True
+    elif m == "HANDS":
+        self.track_body = False
+        self.root_motion = False
+        self.track_hands = True
+        self.track_face = False
+    elif m == "FACE":
+        self.track_body = False
+        self.root_motion = False
+        self.track_hands = False
+        self.track_face = True
 
 
 # ----------------------------------------------------------------------------- Scene Settings
@@ -71,23 +98,36 @@ class MOCAP_PG_Settings(bpy.types.PropertyGroup):
         default=True,
         description="Serve over HTTPS with an auto-generated self-signed TLS certificate so mobile browsers allow camera access over Wi-Fi",
     )
+    tracking_mode: EnumProperty(
+        name="Capture Mode",
+        items=[
+            ("FULL",  "Full Body + Hands + Face", "Track full 33-point body, legs, 2x21 hands, and 478-point face"),
+            ("UPPER", "Upper Body (Seated / Desk)", "Track spine, shoulders, arms, hands, and face while locking hips and legs in place"),
+            ("HANDS", "Hands & Fingers Only", "Lock body and face in rest pose; only animate wrists and all 30 finger phalanges"),
+            ("FACE",  "Face & Head Only", "Lock body and hands in rest pose; only animate 3D head/neck and all 52 facial expressions"),
+        ],
+        default="UPPER",
+        update=_on_mode_updated,
+        description="Choose which part of the Rigify rig to animate (automatically locks unselected body parts so they never drift or drag)",
+    )
     limb_mode: EnumProperty(
         name="Rig Mode",
         items=[
-            ("FK", "FK Full Body (Recommended)", "Drive Rigify FK limb controls (upper_arm_fk, forearm_fk, thigh_fk, shin_fk)"),
+            ("FK", "FK Controls (Recommended)", "Drive Rigify FK limb controls (upper_arm_fk, forearm_fk, thigh_fk, shin_fk)"),
             ("HYBRID", "Hybrid (FK Arms + IK Legs)", "FK arms + IK foot targets with floor clamping"),
-            ("IK", "IK Full Body", "Drive Rigify IK hand and foot targets + pole vectors"),
+            ("IK", "IK Targets", "Drive Rigify IK hand and foot targets + pole vectors"),
         ],
         default="FK",
     )
-    track_body: BoolProperty(name="Full Body (33 pts)", default=True, description="Track spine, shoulders, arms, hips, and legs")
-    track_hands: BoolProperty(name="Hands & Fingers (2x21 pts)", default=True, description="Track wrists and all 30 finger phalanges")
-    track_face: BoolProperty(name="Face & Head (478 pts + 52 ARKit)", default=True, description="Track 3D head pose, jaw, eyes, brows, lips, and ARKit shape keys")
+    track_body: BoolProperty(name="Body (Spine & Limbs)", default=True, description="Track spine, shoulders, arms, and (in Full Body mode) legs")
+    upper_body_only: BoolProperty(name="Lock Hips & Legs (Upper Body Only)", default=True, description="Keep pelvis and legs locked in place so seated/half-body camera views never drag the character")
+    track_hands: BoolProperty(name="Hands & 30 Finger Bones", default=True, description="Track wrists and all 30 finger phalanges (thumb, index, middle, ring, pinky)")
+    track_face: BoolProperty(name="Face Rig & 52 ARKit Shapes", default=True, description="Track 3D head pose, jaw, eyes, lids, brows, lips, cheeks, nose, and ARKit shape keys")
     drive_shapekeys: BoolProperty(name="Drive Mesh ARKit Shape Keys", default=True, description="Also apply 52 ARKit blendshapes to child meshes if present")
     mirror: BoolProperty(name="Mirror Mode (Selfie)", default=True, description="Act like a mirror (moving your right side moves the character on the right side of the screen)")
-    root_motion: BoolProperty(name="3D Root Translation", default=True, description="Translate the character's torso in X/Y/Z as you step or crouch")
+    root_motion: BoolProperty(name="Unlock 3D Root Translation", default=False, description="Translate the character's torso in X/Y/Z when your whole body (head to ankles) steps or crouches in camera view")
     floor_clamp: BoolProperty(name="Floor Contact Clamp", default=True, description="Prevent feet and hips from sinking through the floor plane (Z = 0)")
-    smoothing: FloatProperty(name="Smoothing", default=0.55, min=0.02, max=0.98, subtype="FACTOR", description="One-Euro adaptive jitter filter strength")
+    smoothing: FloatProperty(name="Smoothing & Anti-Jitter", default=0.65, min=0.02, max=0.98, subtype="FACTOR", description="One-Euro adaptive filter + stationary deadzone strength")
     influence: FloatProperty(name="Pose Influence", default=1.0, min=0.0, max=1.0, subtype="FACTOR", description="Blend between rest pose and live tracked pose")
     root_scale: FloatProperty(name="Root Motion Scale", default=1.0, min=0.1, max=3.0, description="Multiplier for 3D hip translation")
     recording: BoolProperty(name="Record Keyframes Live", default=False, description="Insert keyframes on the active timeline frame as motion arrives")
@@ -133,9 +173,15 @@ def _timer_tick():
                     cfg.recording = not cfg.recording
                 elif cmd == "reset_pose" and rig:
                     _reset_rig_pose(rig)
+                elif cmd == "set_mode":
+                    new_mode = msg.get("mode", "")
+                    if new_mode in ("FULL", "UPPER", "HANDS", "FACE"):
+                        cfg.tracking_mode = new_mode
             elif mtype == "frame":
                 if msg.get("calibrate"):
                     _SOLVER.calibrate_next()
+                if msg.get("mode") in ("FULL", "UPPER", "HANDS", "FACE") and msg.get("mode_Explicit"):
+                    cfg.tracking_mode = msg["mode"]
                 latest_pose_frame = msg
 
         if latest_pose_frame and rig:
@@ -169,6 +215,8 @@ def _reset_rig_pose(rig):
         pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
         pb.rotation_euler = (0.0, 0.0, 0.0)
         pb.scale = (1.0, 1.0, 1.0)
+    _SOLVER.reset_filters()
+    _SOLVER.calibrate_next()
 
 
 # ----------------------------------------------------------------------------- Operators
@@ -250,9 +298,10 @@ class MOCAP_OT_SpawnRigify(bpy.types.Operator):
             self.report({"WARNING"}, f"Rigify generate fallback to MetaRig ({ex})")
             rig = meta
 
-        context.scene.mocap_studio.target_rig = rig
+        cfg = context.scene.mocap_studio
+        cfg.target_rig = rig
         _SOLVER.inspect_rig(rig)
-        _SOLVER.configure_rig_switches(rig, context.scene.mocap_studio.limb_mode)
+        _SOLVER.configure_rig_switches(rig, cfg.limb_mode, cfg.tracking_mode)
         self.report({"INFO"}, f"Target rig ready: {rig.name}")
         return {"FINISHED"}
 
@@ -260,7 +309,7 @@ class MOCAP_OT_SpawnRigify(bpy.types.Operator):
 class MOCAP_OT_Calibrate(bpy.types.Operator):
     bl_idname = "mocap.calibrate"
     bl_label = "Calibrate Neutral Pose"
-    bl_description = "Stand facing the phone camera and click to set the current posture and position as neutral rest zero"
+    bl_description = "Stand or sit facing the camera and click to set your current posture and head angle as neutral zero"
 
     def execute(self, context):
         _SOLVER.calibrate_next()
@@ -280,14 +329,13 @@ class MOCAP_OT_ResetPose(bpy.types.Operator):
             self.report({"WARNING"}, "No target rig selected")
             return {"CANCELLED"}
         _reset_rig_pose(rig)
-        _SOLVER.reset_filters()
         return {"FINISHED"}
 
 
 class MOCAP_OT_ToggleDemo(bpy.types.Operator):
     bl_idname = "mocap.toggle_demo"
     bl_label = "Toggle Built-in Demo Actor"
-    bl_description = "Stream synthetic full-body + hands + face motion directly into Rigify to test the rig without a phone"
+    bl_description = "Stream synthetic motion directly into Rigify to test the rig in the selected Capture Mode without a phone"
 
     def execute(self, context):
         global _DEMO_RUNNING
@@ -347,6 +395,7 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
         ips = _LAST_IPS or server.local_ips()
         proto = "https" if cfg.use_https else "http"
 
+        # 1. Wireless Server
         box = layout.box()
         row = box.row(align=True)
         row.label(text="1. Wireless Phone Server", icon="WORLD")
@@ -371,7 +420,6 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
                 r.label(text=url, icon="LINKED")
             r = ubox.row(align=True)
             r.operator("mocap.copy_url", icon="COPYDOWN", text="Copy Phone URL")
-            ubox.label(text="Tip: On phone, tap 'Advanced -> Proceed' once", icon="INFO")
 
             fps = _BUS.live_rate()
             clients = list(_BUS.clients.values())
@@ -381,18 +429,29 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
             else:
                 srow.label(text=f"Waiting for phone... ({ _BUS.received } pkts)", icon="TIME")
 
+        # 2. Rigify Target
         rbox = layout.box()
         rbox.label(text="2. Rigify Character Target", icon="ARMATURE_DATA")
         rbox.prop(cfg, "target_rig", text="Rig")
         row = rbox.row(align=True)
         row.operator("mocap.spawn_rigify", icon="OUTLINER_OB_ARMATURE", text="Generate Rigify Human")
-        row.operator("mocap.reset_pose", icon="LOOP_BACK", text="Reset")
-        rbox.prop(cfg, "limb_mode", text="Solver")
+        row.operator("mocap.reset_pose", icon="LOOP_BACK", text="Reset Pose")
+        rbox.prop(cfg, "limb_mode", text="Limb Solver")
 
+        # 3. Capture Mode & Channel Isolation
         tbox = layout.box()
-        tbox.label(text="3. Tracking Channels & Solver", icon="POSE_HLT")
+        tbox.label(text="3. Capture Mode (Isolated)", icon="POSE_HLT")
+        tbox.prop(cfg, "tracking_mode", text="Mode")
+
         col = tbox.column(align=True)
-        col.prop(cfg, "track_body")
+        if cfg.tracking_mode in ("FULL", "UPPER"):
+            col.prop(cfg, "track_body")
+            col.prop(cfg, "upper_body_only")
+            if not cfg.upper_body_only:
+                col.prop(cfg, "root_motion")
+                if cfg.root_motion:
+                    col.prop(cfg, "root_scale", slider=True)
+                col.prop(cfg, "floor_clamp")
         col.prop(cfg, "track_hands")
         col.prop(cfg, "track_face")
         if cfg.track_face:
@@ -401,16 +460,12 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
         tbox.separator()
         col2 = tbox.column(align=True)
         col2.prop(cfg, "mirror")
-        col2.prop(cfg, "root_motion")
-        col2.prop(cfg, "floor_clamp")
         col2.prop(cfg, "smoothing", slider=True)
         col2.prop(cfg, "influence", slider=True)
-        if cfg.root_motion:
-            col2.prop(cfg, "root_scale", slider=True)
 
         crow = tbox.row(align=True)
         crow.scale_y = 1.25
-        crow.operator("mocap.calibrate", icon="RECOVER_LAST", text="Calibrate Neutral Pose")
+        crow.operator("mocap.calibrate", icon="RECOVER_LAST", text="Calibrate Zero Pose")
         crow.operator(
             "mocap.toggle_demo",
             icon="OUTLINER_OB_CAMERA" if not _DEMO_RUNNING else "SNAP_FACE",
@@ -418,6 +473,7 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
             depress=_DEMO_RUNNING,
         )
 
+        # 4. Recording
         kbox = layout.box()
         kbox.label(text="4. Live Recording / Take Capture", icon="REC")
         rrow = kbox.row(align=True)

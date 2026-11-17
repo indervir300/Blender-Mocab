@@ -53,7 +53,7 @@
 
     .stage {
       position: relative;
-      width: min(100%, calc((100vh - 95px) * var(--ar, 1.3333)));
+      width: min(100%, calc((100vh - 130px) * var(--ar, 1.3333)));
       aspect-ratio: var(--ar, 1.3333);
       background: radial-gradient(ellipse at 50% 40%, #131a2b, #05070c 75%);
       border: 1px solid var(--line);
@@ -86,7 +86,6 @@
       pointer-events: none;
     }
 
-    /* Top live telemetry bar inside camera stage */
     .topbar {
       position: absolute;
       top: 10px;
@@ -137,7 +136,41 @@
       }
     }
 
-    /* Quick action bar under stage for mobile actors */
+    /* Mode Selector Bar directly under camera stage */
+    .modebar {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      width: 100%;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 6px;
+    }
+
+    .mbtn {
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--fg);
+      background: #0b0f18;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 9px 8px;
+      cursor: pointer;
+      text-align: center;
+    }
+
+    .mbtn:hover {
+      border-color: var(--accent);
+    }
+
+    .mbtn.on {
+      background: var(--accent);
+      color: #06121c;
+      border-color: var(--accent);
+    }
+
     .quickbar {
       display: flex;
       flex-wrap: wrap;
@@ -455,6 +488,10 @@
       .stage {
         width: 100%;
       }
+
+      .modebar {
+        grid-template-columns: 1fr 1fr;
+      }
     }
   </style>
 </head>
@@ -476,8 +513,8 @@
         <div id="countdown" hidden>3</div>
 
         <div id="intro">
-          <h2>X-RAY RIGIFY MOCAP</h2>
-          <p>Suitless Full-Body (33 pts) + 3D Hands (21 pts) + Facial Blendshapes &amp; X-Ray Anatomy streamed live to Blender Rigify.</p>
+          <h2>X-RAY RIGIFY MOCAP v2</h2>
+          <p>Choose your Capture Mode below (Face Only, Hands Only, Upper Body, or Full Body) and stream live to Blender Rigify.</p>
           <div class="intro-btns">
             <button class="big" id="start">Start Front Camera</button>
             <button class="big secondary" id="startRear">Rear Camera (Full Body)</button>
@@ -486,8 +523,16 @@
         </div>
       </div>
 
+      <!-- 4 Exclusive Mode Presets (syncs immediately with Blender Rigify) -->
+      <div class="modebar" id="modebar">
+        <button class="mbtn" data-mode="FACE" type="button">Face &amp; Head Only</button>
+        <button class="mbtn" data-mode="HANDS" type="button">Hands &amp; Fingers Only</button>
+        <button class="mbtn on" data-mode="UPPER" type="button">Upper Body (Desk)</button>
+        <button class="mbtn" data-mode="FULL" type="button">Full Body + Legs</button>
+      </div>
+
       <div class="quickbar">
-        <button class="qbtn accent" id="btnCalib" type="button">Calibrate T-Pose (3s)</button>
+        <button class="qbtn accent" id="btnCalib" type="button">Calibrate Zero Pose (3s)</button>
         <button class="qbtn" id="btnRec" type="button">Record in Blender</button>
         <button class="qbtn" id="btnFlipCam" type="button">Switch Camera</button>
         <button class="qbtn" id="btnResetRig" type="button">Reset Rig</button>
@@ -495,19 +540,19 @@
     </div>
 
     <aside>
-      <h1><span>X-Ray Mocap Studio</span><span class="badge">Rigify Live</span></h1>
+      <h1><span>X-Ray Mocap Studio</span><span class="badge" id="modebadge">UPPER</span></h1>
 
       <div class="panel">
         <div id="status">Tap Start Camera to begin tracking and streaming to Blender.</div>
       </div>
 
       <div class="panel">
-        <h3>Mocap Tracking Channels</h3>
+        <h3>Active Tracking Channels</h3>
         <div class="checks" style="margin-top:4px">
-          <label class="ck"><input type="checkbox" id="T_body" checked><i style="background:#57d98a"></i>Full Body (33)</label>
+          <label class="ck"><input type="checkbox" id="T_body" checked><i style="background:#57d98a"></i>Body (33 pts)</label>
           <label class="ck"><input type="checkbox" id="T_hands" checked><i style="background:#ffb703"></i>Hands (2×21)</label>
           <label class="ck"><input type="checkbox" id="T_face" checked><i style="background:#7fd1ff"></i>Face + 52 ARKit</label>
-          <label class="ck"><input type="checkbox" id="L_bodyrig" checked><i style="background:#38bdf8"></i>3D Body Skeleton</label>
+          <label class="ck"><input type="checkbox" id="L_bodyrig" checked><i style="background:#38bdf8"></i>3D Skeleton HUD</label>
         </div>
       </div>
 
@@ -592,10 +637,42 @@
     const POSE_MODEL = MODELS + "pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
     const META = JSON.parse($("meshmeta").textContent);
 
+    // ------------------------------ Settings ------------------------------
+    const DEFAULTS = {
+      mode: "UPPER",
+      skull: true, brain: false, muscles: false, eyes: true, outline: true, hands: true,
+      trackBody: true, trackHands: true, trackFace: true, bodyRig: true,
+      style: "xray", bright: 1, real: 0.28, feather: 0.2, reveal: "whole", cut: 0.5, showdata: true,
+      fs: 1, fw: 1, fh: 1, fd: 1, fx: 0, fy: 0, fz: 0, labels: false
+    };
+    let S = Object.assign({}, DEFAULTS);
+    try {Object.assign(S, JSON.parse(localStorage.getItem("xr_mocap_v2") || "{}"));} catch (e) {}
+    function save() {try {localStorage.setItem("xr_mocap_v2", JSON.stringify(S));} catch (e) {}}
+    const LAYERS = ["skull", "brain", "muscles", "eyes", "outline", "hands"];
+    const SLIDERS = ["bright", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz"];
+
     // ------------------------------ Blender Live Bridge ------------------------------
-    let ws = null, wsConnected = false, blenderStatus = {rec: false, frame: 1, rig: ""};
+    let ws = null, wsConnected = false, blenderStatus = {rec: false, frame: 1, rig: "", mode: "UPPER"};
     let pendingCalibrate = false;
     let facingMode = "user";
+
+    function setCaptureMode(mode, notifyBlender = true) {
+      S.mode = mode;
+      if (mode === "FACE") {
+        S.trackFace = true; S.trackHands = false; S.trackBody = false; S.bodyRig = false; S.skull = true; S.hands = false;
+      } else if (mode === "HANDS") {
+        S.trackFace = false; S.trackHands = true; S.trackBody = false; S.bodyRig = false; S.skull = false; S.hands = true;
+      } else if (mode === "UPPER") {
+        S.trackFace = true; S.trackHands = true; S.trackBody = true; S.bodyRig = true; S.skull = true; S.hands = true;
+      } else if (mode === "FULL") {
+        S.trackFace = true; S.trackHands = true; S.trackBody = true; S.bodyRig = true; S.skull = true; S.hands = true;
+      }
+      save();
+      syncUI();
+      if (notifyBlender) {
+        sendToBlender({type: "cmd", cmd: "set_mode", mode});
+      }
+    }
 
     function connectBlender() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -605,6 +682,7 @@
           wsConnected = true;
           $("wsdot").className = "dot ok";
           $("wstext").textContent = "Blender Connected";
+          sendToBlender({type: "cmd", cmd: "set_mode", mode: S.mode});
         };
         ws.onmessage = ev => {
           try {
@@ -614,7 +692,7 @@
               $("recdot").className = msg.rec ? "dot rec" : "dot ok";
               $("btnRec").classList.toggle("rec-on", !!msg.rec);
               $("btnRec").textContent = msg.rec ? ("Recording (F " + msg.frame + ")") : "Record in Blender";
-              $("wstext").textContent = msg.rig ? ("Rig: " + msg.rig) : "Blender Connected";
+              $("wstext").textContent = msg.rig ? ("Rig: " + msg.rig + " [" + (msg.mode || S.mode) + "]") : "Blender Connected";
             }
           } catch (e) {}
         };
@@ -654,27 +732,16 @@
           cd.hidden = true;
           pendingCalibrate = true;
           sendToBlender({type: "cmd", cmd: "calibrate"});
-          setStatus("Calibrated T-Pose / Neutral Pose in Blender!", "ok");
+          setStatus("Calibrated Zero Pose in Blender!", "ok");
         }
       }, 900);
     };
     $("btnRec").onclick = () => sendToBlender({type: "cmd", cmd: "record_toggle"});
     $("btnResetRig").onclick = () => sendToBlender({type: "cmd", cmd: "reset_pose"});
 
-    // ------------------------------ Settings ------------------------------
-    const DEFAULTS = {
-      skull: true, brain: false, muscles: false, eyes: true, outline: true, hands: true,
-      trackBody: true, trackHands: true, trackFace: true, bodyRig: true,
-      style: "xray", bright: 1, real: 0.28, feather: 0.2, reveal: "whole", cut: 0.5, showdata: true,
-      fs: 1, fw: 1, fh: 1, fd: 1, fx: 0, fy: 0, fz: 0, labels: false
-    };
-    let S = Object.assign({}, DEFAULTS);
-    try {Object.assign(S, JSON.parse(localStorage.getItem("xr_mocap_settings") || "{}"));} catch (e) {}
-    function save() {try {localStorage.setItem("xr_mocap_settings", JSON.stringify(S));} catch (e) {}}
-    const LAYERS = ["skull", "brain", "muscles", "eyes", "outline", "hands"];
-    const SLIDERS = ["bright", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz"];
-
     function syncUI() {
+      for (const b of $("modebar").children) b.classList.toggle("on", b.dataset.mode === S.mode);
+      $("modebadge").textContent = S.mode;
       for (const k of LAYERS) $("L_" + k).checked = S[k];
       $("T_body").checked = S.trackBody;
       $("T_hands").checked = S.trackHands;
@@ -690,6 +757,7 @@
       $("cutrow").hidden = S.reveal === "whole";
       $("cutlabel").textContent = S.reveal === "lens" ? "Lens size" : "Cut position";
     }
+    for (const b of $("modebar").children) b.onclick = () => setCaptureMode(b.dataset.mode, true);
     for (const k of LAYERS) $("L_" + k).onchange = e => {S[k] = e.target.checked; save();};
     $("T_body").onchange = e => {S.trackBody = e.target.checked; save();};
     $("T_hands").onchange = e => {S.trackHands = e.target.checked; save();};
@@ -715,12 +783,8 @@
     const meshes = {};
     const handRigs = [];
     const BONES = [[1, 2], [2, 3], [3, 4], [5, 6], [6, 7], [7, 8], [9, 10], [10, 11], [11, 12], [13, 14], [14, 15], [15, 16], [17, 18], [18, 19], [19, 20]];
-    const POSE_LINKS = [
-      [11, 12], [11, 23], [12, 24], [23, 24],
-      [11, 13], [13, 15], [12, 14], [14, 16],
-      [23, 25], [25, 27], [27, 31], [27, 29],
-      [24, 26], [26, 28], [28, 32], [28, 30]
-    ];
+    const UPPER_LINKS = [[11, 12], [11, 23], [12, 24], [23, 24], [11, 13], [13, 15], [12, 14], [14, 16]];
+    const LOWER_LINKS = [[23, 25], [25, 27], [27, 31], [27, 29], [24, 26], [26, 28], [28, 32], [28, 30]];
 
     const VERT = `
 uniform mat4 uToHead; uniform float uOrtho;
@@ -1072,43 +1136,42 @@ void main() {
       }
     }
 
-    // ------------------------------ Draw X-Ray Full Body Skeleton Overlay ------------------------------
+    // ------------------------------ Draw X-Ray Body Skeleton Overlay ------------------------------
     function drawBodyRigHUD(g, poseScr) {
       if (!poseScr || !S.bodyRig) return;
       const flip = facingMode === "user";
       const px = i => (flip ? (1 - poseScr[i].x) : poseScr[i].x) * W;
       const py = i => poseScr[i].y * H;
 
+      const links = S.mode === "FULL" ? [...UPPER_LINKS, ...LOWER_LINKS] : UPPER_LINKS;
+
       g.save();
       g.lineCap = "round";
       g.lineJoin = "round";
 
-      // Outer X-Ray bone glow
       g.strokeStyle = "rgba(56, 189, 248, 0.32)";
       g.lineWidth = 11;
-      for (const [a, b] of POSE_LINKS) {
-        if ((poseScr[a].visibility || 1) < 0.25 || (poseScr[b].visibility || 1) < 0.25) continue;
+      for (const [a, b] of links) {
+        if ((poseScr[a].visibility || 1) < 0.45 || (poseScr[b].visibility || 1) < 0.45) continue;
         g.beginPath(); g.moveTo(px(a), py(a)); g.lineTo(px(b), py(b)); g.stroke();
       }
 
-      // Inner crisp bone core
       g.strokeStyle = "rgba(186, 230, 253, 0.92)";
       g.lineWidth = 3.2;
-      for (const [a, b] of POSE_LINKS) {
-        if ((poseScr[a].visibility || 1) < 0.25 || (poseScr[b].visibility || 1) < 0.25) continue;
+      for (const [a, b] of links) {
+        if ((poseScr[a].visibility || 1) < 0.45 || (poseScr[b].visibility || 1) < 0.45) continue;
         g.beginPath(); g.moveTo(px(a), py(a)); g.lineTo(px(b), py(b)); g.stroke();
       }
 
-      // Spine centerline (hip midpoint -> shoulder midpoint -> neck)
       const hx = 0.5 * (px(23) + px(24)), hy = 0.5 * (py(23) + py(24));
       const sx = 0.5 * (px(11) + px(12)), sy = 0.5 * (py(11) + py(12));
       g.strokeStyle = "rgba(87, 217, 138, 0.85)";
       g.lineWidth = 3;
       g.beginPath(); g.moveTo(hx, hy); g.lineTo(sx, sy); g.stroke();
 
-      // Joint capsules
-      for (const i of [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 31, 32]) {
-        if ((poseScr[i].visibility || 1) < 0.25) continue;
+      const jList = S.mode === "FULL" ? [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 31, 32] : [11, 12, 13, 14, 15, 16, 23, 24];
+      for (const i of jList) {
+        if ((poseScr[i].visibility || 1) < 0.45) continue;
         g.fillStyle = "#090c13";
         g.beginPath(); g.arc(px(i), py(i), 5.2, 0, 6.3); g.fill();
         g.fillStyle = (i % 2 === 1) ? "#57d98a" : "#7fd1ff";
@@ -1164,15 +1227,11 @@ void main() {
       if (S.showdata && now - dataAt > 140) {
         dataAt = now;
         const pad = k => (k + "                  ").slice(0, 17), rows = [];
-        rows.push(["blender link", wsConnected ? ("LIVE (" + (blenderStatus.rig || "auto") + ")") : "waiting…"]);
-        rows.push(["body pose (33)", poseScr ? "tracked (3D world + root)" : "not in view"]);
-        rows.push(["hands (2x21)", hands.length ? hands.map((h, i) => sides[i] ? "R(21)" : "L(21)").join(" + ") : "none"]);
-        rows.push(["face + ARKit", head.found ? ("478 pts + " + (blendshapeCount || 52) + " shapes") : "not in view"]);
-        if (head.found) {
-          const eu = new THREE.Euler().setFromQuaternion(head.quat, "YXZ"), deg = r => (r * 57.2958).toFixed(0) + "°";
-          rows.push(["head rot / jaw", deg(eu.y) + " " + deg(eu.x) + " / jaw " + head.jaw.toFixed(2)]);
-        }
-        rows.push(["stream rate", fps + " FPS"]);
+        rows.push(["capture mode", S.mode + " (" + (wsConnected ? "LIVE" : "offline") + ")"]);
+        rows.push(["body pose (33)", S.trackBody ? (poseScr ? (S.mode === "UPPER" ? "upper body locked-hips" : "full body tracked") : "not in view") : "OFF (locked)"]);
+        rows.push(["hands (2x21)", S.trackHands ? (hands.length ? hands.map((h, i) => sides[i] ? "R(21)" : "L(21)").join(" + ") : "waiting…") : "OFF (locked)"]);
+        rows.push(["face + ARKit", S.trackFace ? (head.found ? ("478 pts + " + (blendshapeCount || 52) + " shapes") : "waiting…") : "OFF (locked)"]);
+        rows.push(["stream speed", fps + " FPS (only active models run)"]);
         $("data").textContent = rows.map(r => pad(r[0]) + r[1]).join("\n");
       }
 
@@ -1225,7 +1284,7 @@ void main() {
         const handMap = {};
 
         try {
-          // 1. Full Body 3D Pose (33 pts)
+          // Only run the AI models enabled for the active Capture Mode -> much faster FPS on mobile!
           if (poseTracker && S.trackBody) {
             const pr = poseTracker.detectForVideo(video, now);
             if (pr.landmarks && pr.landmarks[0] && pr.worldLandmarks && pr.worldLandmarks[0]) {
@@ -1234,7 +1293,6 @@ void main() {
             }
           }
 
-          // 2. Face 478 + 52 ARKit Blendshapes + 4x4 Matrix
           if (faceTracker && S.trackFace) {
             const fr = faceTracker.detectForVideo(video, now);
             faceLms = fr.faceLandmarks && fr.faceLandmarks[0];
@@ -1258,8 +1316,7 @@ void main() {
             head.found = false;
           }
 
-          // 3. 21-Point Dual Hands
-          if (handTracker && (S.trackHands || S.hands || S.reveal === "lens")) {
+          if (handTracker && (S.trackHands || S.reveal === "lens")) {
             const hr = handTracker.detectForVideo(video, now);
             hands = hr.landmarks || [];
             const wHands = hr.worldLandmarks || hands;
@@ -1282,10 +1339,9 @@ void main() {
           return;
         }
 
-        // Build compact Mocap Packet & stream to Blender
-        const pkt = {type: "frame", t: Math.round(now)};
+        const pkt = {type: "frame", t: Math.round(now), mode: S.mode};
         if (pendingCalibrate) {pkt.calibrate = true; pendingCalibrate = false;}
-        if (poseWorld && poseScr) {
+        if (poseWorld && poseScr && S.trackBody) {
           const wArr = new Array(99), sArr = new Array(99), vArr = new Array(33);
           for (let i = 0; i < 33; i++) {
             const pw = poseWorld[i], ps = poseScr[i];
@@ -1295,14 +1351,17 @@ void main() {
             sArr[i * 3] = Math.round(ps.x * 10000) / 10000;
             sArr[i * 3 + 1] = Math.round(ps.y * 10000) / 10000;
             sArr[i * 3 + 2] = Math.round(ps.z * 10000) / 10000;
-            vArr[i] = Math.round((ps.visibility !== undefined ? ps.visibility : 1) * 100) / 100;
+            // Zero visibility if landmark is outside the [0.02..0.98] camera frame!
+            const inFrame = ps.x > 0.02 && ps.x < 0.98 && ps.y > 0.02 && ps.y < 0.98;
+            const rawV = ps.visibility !== undefined ? ps.visibility : 1;
+            vArr[i] = inFrame ? Math.round(rawV * 100) / 100 : 0;
           }
           pkt.pose = {w: wArr, s: sArr, v: vArr, has_face: !!faceMatData};
         }
-        if (faceMatData || faceBlendMap) {
+        if ((faceMatData || faceBlendMap) && S.trackFace) {
           pkt.face = {m: faceMatData, b: faceBlendMap};
         }
-        if (handMap.L || handMap.R) {
+        if ((handMap.L || handMap.R) && S.trackHands) {
           pkt.hands = handMap;
         }
         if (pkt.pose || pkt.face || pkt.hands) {
@@ -1310,21 +1369,21 @@ void main() {
         }
 
         const activeParts = [];
-        if (poseScr) activeParts.push("Body(33)");
-        if (head.found) activeParts.push("Face(478)");
-        if (hands.length) activeParts.push("Hands(" + hands.length + ")");
-        say(activeParts.length ? ("Streaming to Blender Rigify: " + activeParts.join(" + "))
-          : "Step into view of the camera.", activeParts.length ? "ok" : "bad");
+        if (poseScr && S.trackBody) activeParts.push(S.mode === "UPPER" ? "UpperBody" : "FullBody");
+        if (head.found && S.trackFace) activeParts.push("Face(52)");
+        if (hands.length && S.trackHands) activeParts.push("Hands(" + hands.length + ")");
+        say(activeParts.length ? ("Streaming [" + S.mode + "]: " + activeParts.join(" + "))
+          : "Place your " + S.mode.toLowerCase() + " in view of the camera.", activeParts.length ? "ok" : "bad");
 
         renderFrame(now, faceLms, hands, sides, poseScr, blendCount);
       }
       tick();
     }
 
-    // ------------------------------ Synthetic Full-Body + Face + Hands Demo Loop ------------------------------
+    // ------------------------------ Synthetic Demo Loop ------------------------------
     function demoLoop() {
       $("intro").hidden = true;
-      setStatus("Demo Actor streaming Full-Body + Hands + Face to Blender Rigify!", "ok");
+      setStatus("Demo Actor streaming [" + S.mode + "] to Blender Rigify!", "ok");
       const base = META.demoHand, cx = base[9][0], cy = base[9][1], cz = base[9][2];
       function tick() {
         requestAnimationFrame(tick);
@@ -1338,12 +1397,11 @@ void main() {
           lms[id] = {x: (v.x + 1) / 2, y: (1 - v.y) / 2, z: 0};
         }
         const jaw = 0.35 + 0.35 * Math.sin(t * 2.4);
-        updateHead(m.elements, lms, jaw);
+        if (S.trackFace) updateHead(m.elements, lms, jaw); else head.found = false;
 
         const k = 0.0021 * H / W * (4 / 3);
         const hand = base.map(p => ({x: 0.22 - (p[0] - cx) * k, y: 0.56 + (p[2] - cz) * k * W / H, z: (p[1] - cy) * k}));
 
-        // Synthetic 33-point body in world & screen space
         const wArr = new Array(99).fill(0), sArr = new Array(99).fill(0.5), vArr = new Array(33).fill(0.99);
         const poseScr = new Array(33);
         const setP = (i, x, y, z) => {
@@ -1367,14 +1425,12 @@ void main() {
         setP(26, -0.11, 0.42, -0.08 * Math.max(0, -Math.sin(t * 1.3)));
         setP(28, -0.11, 0.82, 0.03); setP(30, -0.11, 0.86, 0.06); setP(32, -0.11, 0.86, -0.09);
 
-        sendToBlender({
-          type: "frame",
-          t: Math.round(now),
-          pose: {w: wArr, s: sArr, v: vArr, has_face: true},
-          face: {m: Array.from(m.elements), b: {jawOpen: jaw, mouthSmileLeft: 0.4, mouthSmileRight: 0.4}}
-        });
+        const pkt = {type: "frame", t: Math.round(now), mode: S.mode};
+        if (S.trackBody) pkt.pose = {w: wArr, s: sArr, v: vArr, has_face: S.trackFace};
+        if (S.trackFace) pkt.face = {m: Array.from(m.elements), b: {jawOpen: jaw, mouthSmileLeft: 0.4, mouthSmileRight: 0.4}};
+        sendToBlender(pkt);
 
-        renderFrame(now, FIT_IDS.map(id => lms[id]), [hand], [true], poseScr, 52);
+        renderFrame(now, S.trackFace ? FIT_IDS.map(id => lms[id]) : null, S.trackHands ? [hand] : [], [true], S.trackBody ? poseScr : null, 52);
       }
       tick();
     }
@@ -1409,7 +1465,7 @@ void main() {
         await boot();
         if (!faceTracker) {
           stageName = "AI trackers";
-          setStatus("Loading MediaPipe Pose + Face + Hand models (first run takes a few seconds)…");
+          setStatus("Loading MediaPipe Pose + Face + Hand models…");
           await loadTrackers();
         }
         resize();
@@ -1422,7 +1478,7 @@ void main() {
     }
 
     $("start").onclick = () => startCamera("user");
-    $("startRear").onclick = () => startCamera("environment");
+    $("startRear").onclick = () => {setCaptureMode("FULL", true); startCamera("environment");};
     $("btnFlipCam").onclick = () => startCamera(facingMode === "user" ? "environment" : "user");
     $("startDemo").onclick = () => boot().then(demoLoop).catch(e => setStatus("Demo failed: " + e.message, "bad"));
 
