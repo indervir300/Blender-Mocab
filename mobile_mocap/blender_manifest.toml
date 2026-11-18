@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "mobile_mocap"
-version = "1.0.0"
-name = "X-Ray Rigify Mocap Studio (Mobile Live Tracker)"
-tagline = "Suitless full-body, 21-point hand & 52-blendshape face mocap from your phone into Rigify"
+version = "3.0.0"
+name = "X-Ray Rigify Mocap Studio"
+tagline = "Phone-based body, hand and face mocap for Rigify"
 maintainer = "X-Ray Mocap Studio"
 type = "add-on"
 
@@ -14,5 +14,12 @@ license = [
 ]
 
 [permissions]
-network = "Serve the mobile camera tracker web app and receive live WebSocket motion frames on your local Wi-Fi"
-files = "Save self-signed local HTTPS certificate for mobile browser camera access"
+network = "Stream live motion from your phone over local Wi-Fi"
+files = "Store a local HTTPS certificate for phone camera access"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "_certs/",
+]

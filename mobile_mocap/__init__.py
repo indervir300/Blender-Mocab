@@ -1,28 +1,31 @@
-"""X-Ray Rigify Mocap Studio — Blender Add-on / Extension (v2).
+"""X-Ray Rigify Mocap Studio — Blender Add-on / Extension (v3).
 
 Turns any smartphone (or laptop webcam) into a wireless, suit-free full-body +
 21-point dual-hand + 52-blendshape facial motion capture studio that streams live
-into a Blender Rigify character over Wi-Fi.
+into a Blender Rigify (or generic humanoid) character over Wi-Fi.
 """
 
 bl_info = {
     "name": "X-Ray Rigify Mocap Studio (Mobile Live Tracker)",
     "author": "X-Ray Mocap Studio",
-    "version": (2, 0, 0),
-    "blender": (3, 6, 0),
+    "version": (3, 0, 0),
+    "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Mocap",
-    "description": "Suitless Full-Body, Upper-Body, 21-point Hand & 52-blendshape Facial motion capture from your mobile browser directly onto a Rigify rig.",
+    "description": "Suit-free full-body, 21-point hand and 52-blendshape face motion capture from your phone browser onto a Rigify rig.",
     "category": "Animation",
 }
 
 import os
 import time
 import webbrowser
+
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
 
 from . import certgen, demo_stream, retarget, server
 
+VERSION_STR = "%d.%d.%d" % bl_info["version"]
+MODES = ("FULL", "UPPER", "HANDS", "FACE")
 
 # ----------------------------------------------------------------------------- Runtime Singletons
 
@@ -32,6 +35,9 @@ _SOLVER = retarget.RigifySolver()
 _TIMER_RUNNING = False
 _DEMO_RUNNING = False
 _LAST_IPS = []
+_REC = {"t0": None, "f0": 0, "last": None}
+_STATS = {"solve_ms": 0.0, "parts": "", "applied": 0, "last_apply": 0.0}
+_MERGED = {}          # latest value of every stream part (pose / face / hands / hs)
 
 
 def _get_cert_dir():
@@ -39,20 +45,30 @@ def _get_cert_dir():
     return base or os.path.join(os.path.dirname(os.path.abspath(__file__)), "_certs")
 
 
+def _take_name(rig):
+    ad = getattr(rig, "animation_data", None) if rig else None
+    return ad.action.name if (ad and ad.action) else ""
+
+
 def _update_status_payload(scene):
     cfg = scene.mocap_studio
+    rig = cfg.target_rig
     _BUS.status = {
         "type": "status",
         "rec": bool(cfg.recording),
         "frame": int(scene.frame_current),
-        "rig": cfg.target_rig.name if cfg.target_rig else "",
+        "rig": rig.name if rig else "",
         "mode": cfg.tracking_mode,
+        "mirror": bool(cfg.mirror),
         "fps": round(_BUS.live_rate(), 1),
+        "solve_ms": round(_STATS["solve_ms"], 2),
+        "parts": _STATS["parts"],
+        "take": _take_name(rig),
+        "version": VERSION_STR,
     }
 
 
 def _on_mode_updated(self, context):
-    """Synchronize sub-channel checkboxes when the user picks a Capture Mode preset."""
     m = self.tracking_mode
     if m == "FULL":
         self.track_body = True
@@ -77,136 +93,256 @@ def _on_mode_updated(self, context):
         self.track_face = True
 
 
+def _on_smooth_preset(self, context):
+    p = self.smooth_preset
+    vals = {
+        "RESPONSIVE": (0.30, 0.25, 0.30),
+        "BALANCED": (0.55, 0.45, 0.50),
+        "CINEMATIC": (0.80, 0.70, 0.75),
+    }.get(p)
+    if vals:
+        self.smooth_body, self.smooth_hands, self.smooth_face = vals
+
+
+def _on_recording(self, context):
+    _REC["t0"] = None
+    _REC["last"] = None
+
+
+def _on_rig_changed(self, context):
+    if self.target_rig:
+        _SOLVER.rest_cache.pop(self.target_rig.name, None)
+    _SOLVER.reset_filters()
+    _SOLVER.last_mode = None
+
+
 # ----------------------------------------------------------------------------- Scene Settings
 
 class MOCAP_PG_Settings(bpy.types.PropertyGroup):
     target_rig: PointerProperty(
-        name="Target Rig",
-        type=bpy.types.Object,
-        poll=lambda self, obj: obj.type == "ARMATURE",
-        description="Rigify generated rig or Human MetaRig to drive live",
+        name="Target Rig", type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == "ARMATURE", update=_on_rig_changed,
+        description="Rigify generated rig, Human MetaRig or Mixamo-style humanoid to drive live",
     )
-    port: IntProperty(
-        name="Port",
-        default=8765,
-        min=1024,
-        max=65535,
-        description="HTTPS / WebSocket port for the mobile tracker server",
-    )
-    use_https: BoolProperty(
-        name="HTTPS (Required for Mobile Camera)",
-        default=True,
-        description="Serve over HTTPS with an auto-generated self-signed TLS certificate so mobile browsers allow camera access over Wi-Fi",
-    )
+    port: IntProperty(name="Port", default=8765, min=1024, max=65535,
+                      description="HTTPS / WebSocket port for the mobile tracker server")
+    use_https: BoolProperty(name="HTTPS (Required for Mobile Camera)", default=True,
+                            description="Serve over HTTPS with an auto-generated self-signed certificate so phones allow camera access over Wi-Fi")
+
     tracking_mode: EnumProperty(
         name="Capture Mode",
         items=[
-            ("FULL",  "Full Body + Hands + Face", "Track full 33-point body, legs, 2x21 hands, and 478-point face"),
-            ("UPPER", "Upper Body (Seated / Desk)", "Track spine, shoulders, arms, hands, and face while locking hips and legs in place"),
-            ("HANDS", "Hands & Fingers Only", "Lock body and face in rest pose; only animate wrists and all 30 finger phalanges"),
-            ("FACE",  "Face & Head Only", "Lock body and hands in rest pose; only animate 3D head/neck and all 52 facial expressions"),
+            ("FULL", "Full Body + Hands + Face", "33-point body incl. legs, 2x21 hands and 52 face blendshapes"),
+            ("UPPER", "Upper Body (Seated / Desk)", "Spine, shoulders, arms, hands and face; hips & legs locked"),
+            ("HANDS", "Hands & Fingers Only", "Wrists + 30 finger bones; arms follow the hands around the screen"),
+            ("FACE", "Face & Head Only", "Head / neck orientation + all 52 ARKit facial expressions"),
         ],
-        default="UPPER",
-        update=_on_mode_updated,
-        description="Choose which part of the Rigify rig to animate (automatically locks unselected body parts so they never drift or drag)",
+        default="UPPER", update=_on_mode_updated,
     )
     limb_mode: EnumProperty(
-        name="Rig Mode",
+        name="Limb Solver",
         items=[
-            ("FK", "FK Controls (Recommended)", "Drive Rigify FK limb controls (upper_arm_fk, forearm_fk, thigh_fk, shin_fk)"),
+            ("FK", "FK Controls (Recommended)", "Drive Rigify FK controls (upper_arm_fk, forearm_fk, thigh_fk, shin_fk)"),
             ("HYBRID", "Hybrid (FK Arms + IK Legs)", "FK arms + IK foot targets with floor clamping"),
-            ("IK", "IK Targets", "Drive Rigify IK hand and foot targets + pole vectors"),
+            ("IK", "IK Targets", "Drive Rigify IK hand / foot targets + pole vectors"),
         ],
         default="FK",
     )
-    track_body: BoolProperty(name="Body (Spine & Limbs)", default=True, description="Track spine, shoulders, arms, and (in Full Body mode) legs")
-    upper_body_only: BoolProperty(name="Lock Hips & Legs (Upper Body Only)", default=True, description="Keep pelvis and legs locked in place so seated/half-body camera views never drag the character")
-    track_hands: BoolProperty(name="Hands & 30 Finger Bones", default=True, description="Track wrists and all 30 finger phalanges (thumb, index, middle, ring, pinky)")
-    track_face: BoolProperty(name="Face Rig & 52 ARKit Shapes", default=True, description="Track 3D head pose, jaw, eyes, lids, brows, lips, cheeks, nose, and ARKit shape keys")
-    drive_shapekeys: BoolProperty(name="Drive Mesh ARKit Shape Keys", default=True, description="Also apply 52 ARKit blendshapes to child meshes if present")
-    mirror: BoolProperty(name="Mirror Mode (Selfie)", default=True, description="Act like a mirror (moving your right side moves the character on the right side of the screen)")
-    root_motion: BoolProperty(name="Unlock 3D Root Translation", default=False, description="Translate the character's torso in X/Y/Z when your whole body (head to ankles) steps or crouches in camera view")
-    floor_clamp: BoolProperty(name="Floor Contact Clamp", default=True, description="Prevent feet and hips from sinking through the floor plane (Z = 0)")
-    smoothing: FloatProperty(name="Smoothing & Anti-Jitter", default=0.65, min=0.02, max=0.98, subtype="FACTOR", description="One-Euro adaptive filter + stationary deadzone strength")
-    influence: FloatProperty(name="Pose Influence", default=1.0, min=0.0, max=1.0, subtype="FACTOR", description="Blend between rest pose and live tracked pose")
-    root_scale: FloatProperty(name="Root Motion Scale", default=1.0, min=0.1, max=3.0, description="Multiplier for 3D hip translation")
-    recording: BoolProperty(name="Record Keyframes Live", default=False, description="Insert keyframes on the active timeline frame as motion arrives")
-    auto_advance_frame: BoolProperty(name="Advance Timeline While Recording", default=True, description="Step Blender's current frame forward while recording")
+    track_body: BoolProperty(name="Body (Spine & Limbs)", default=True)
+    upper_body_only: BoolProperty(name="Lock Hips & Legs", default=True,
+                                  description="Keep pelvis and legs at rest (seated / half-body camera framing)")
+    track_hands: BoolProperty(name="Hands & 30 Finger Bones", default=True)
+    track_face: BoolProperty(name="Face Rig & 52 ARKit Shapes", default=True)
+    drive_shapekeys: BoolProperty(name="Drive ARKit Shape Keys", default=True,
+                                  description="Also drive ARKit-named shape keys on meshes bound to the rig")
+    mirror: BoolProperty(name="Mirror Mode (Selfie)", default=True,
+                         description="Act like a mirror: your right side moves the character's left side")
+    root_motion: BoolProperty(name="Root Translation", default=False,
+                              description="Move the character when you step / crouch (needs head-to-ankles in view)")
+    floor_clamp: BoolProperty(name="Floor Clamp", default=True)
+    root_scale: FloatProperty(name="Root Motion Scale", default=1.0, min=0.1, max=3.0)
+    influence: FloatProperty(name="Pose Influence", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+
+    # ---- tuning ----
+    smooth_preset: EnumProperty(
+        name="Smoothing Preset",
+        items=[("RESPONSIVE", "Responsive", "Lowest latency (live performance)"),
+               ("BALANCED", "Balanced", "Good default"),
+               ("CINEMATIC", "Cinematic", "Smoothest motion for recording"),
+               ("CUSTOM", "Custom", "Use the sliders below")],
+        default="BALANCED", update=_on_smooth_preset,
+    )
+    smooth_body: FloatProperty(name="Body Smoothing", default=0.55, min=0.02, max=0.98, subtype="FACTOR")
+    smooth_hands: FloatProperty(name="Hand Smoothing", default=0.45, min=0.02, max=0.98, subtype="FACTOR")
+    smooth_face: FloatProperty(name="Face Smoothing", default=0.50, min=0.02, max=0.98, subtype="FACTOR")
+    depth_trust: FloatProperty(name="Depth Trust", default=0.7, min=0.0, max=1.0, subtype="FACTOR",
+                               description="How much to trust monocular depth (lower = flatter but steadier limbs)")
+    hip_strength: FloatProperty(name="Hip Rotation", default=0.8, min=0.0, max=1.0, subtype="FACTOR")
+    spine_strength: FloatProperty(name="Spine Bend / Twist", default=1.0, min=0.0, max=1.5)
+    shoulder_strength: FloatProperty(name="Shoulder Shrug", default=0.5, min=0.0, max=1.0, subtype="FACTOR")
+    finger_strength: FloatProperty(name="Finger Curl Strength", default=1.0, min=0.3, max=1.6)
+    forearm_twist: FloatProperty(name="Forearm Twist Share", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
+                                 description="Portion of wrist twist moved into the forearm (prevents candy-wrapped wrists)")
+    wrist_limit: FloatProperty(name="Wrist Bend Limit", default=85.0, min=20.0, max=120.0,
+                               description="Maximum wrist bend in degrees (anatomical limit)")
+    track_arms_with_hands: BoolProperty(name="Arms Follow Hands", default=True,
+                                        description="Hands-only mode: arms reach to where your hands are on screen")
+    neck_share: FloatProperty(name="Neck Share", default=0.35, min=0.0, max=0.8, subtype="FACTOR",
+                              description="Portion of head rotation also applied to the neck")
+    face_gain: FloatProperty(name="Expression Gain", default=1.0, min=0.3, max=2.0)
+    eye_gain: FloatProperty(name="Eye Gaze Gain", default=1.0, min=0.0, max=2.0)
+    blink_gain: FloatProperty(name="Blink Gain", default=1.15, min=0.5, max=2.0)
+    lost_hold_time: FloatProperty(name="Hold When Lost (s)", default=0.6, min=0.0, max=5.0,
+                                  description="Keep the last pose this long when a limb leaves the camera")
+    lost_relax: BoolProperty(name="Relax to Rest When Lost", default=True)
+
+    # ---- recording ----
+    recording: BoolProperty(name="Record Keyframes Live", default=False, update=_on_recording)
+    record_timing: EnumProperty(
+        name="Timing",
+        items=[("REALTIME", "Real-Time", "Map capture time to scene FPS (plays back at true speed)"),
+               ("PACKET", "Every Packet", "Advance one frame per received packet"),
+               ("STATIC", "Current Frame", "Keep overwriting the current frame (pose snapshots)")],
+        default="REALTIME",
+    )
+    record_shapekeys: BoolProperty(name="Record Shape Keys", default=True)
 
 
-# ----------------------------------------------------------------------------- Modal / Timer Loop
+# ----------------------------------------------------------------------------- Frame merge + timer
+
+def _merge_frames(frames, cfg, rig):
+    """Collapse a burst of packets into one: newest pose / face / hands, and process commands."""
+    merged = None
+    calibrate = False
+    for msg in frames:
+        mtype = msg.get("type")
+        if mtype == "cmd":
+            cmd = msg.get("cmd")
+            if cmd == "calibrate":
+                _SOLVER.calibrate_next()
+            elif cmd == "record_toggle":
+                cfg.recording = not cfg.recording
+            elif cmd == "record_set":
+                cfg.recording = bool(msg.get("on"))
+            elif cmd == "reset_pose" and rig:
+                _reset_rig_pose(rig)
+            elif cmd == "new_take" and rig:
+                _new_take(bpy.context.scene, rig)
+            elif cmd == "set_mode" and msg.get("mode") in MODES:
+                if cfg.tracking_mode != msg["mode"]:
+                    cfg.tracking_mode = msg["mode"]
+            elif cmd == "set_mirror":
+                cfg.mirror = bool(msg.get("on"))
+        elif mtype == "frame":
+            if msg.get("calibrate"):
+                calibrate = True
+            for k in ("pose", "face"):
+                if k in msg:
+                    _MERGED[k] = msg[k]
+                    _MERGED[k + "_t"] = msg.get("t", 0)
+            if "hands" in msg:
+                _MERGED["hands"] = msg["hands"]
+                _MERGED["hs"] = msg.get("hs") or {}
+                _MERGED["hands_t"] = msg.get("t", 0)
+            merged = msg
+    if merged is None:
+        return None
+    t = merged.get("t", 0)
+    out = {"type": "frame", "t": t}
+    # parts older than 0.35 s are stale (that tracker stopped seeing its target)
+    for k in ("pose", "face"):
+        if k in _MERGED and t - _MERGED.get(k + "_t", 0) < 350:
+            out[k] = _MERGED[k]
+    if "hands" in _MERGED and t - _MERGED.get("hands_t", 0) < 350:
+        out["hands"] = _MERGED["hands"]
+        out["hs"] = _MERGED.get("hs", {})
+    if calibrate:
+        out["calibrate"] = True
+    return out
+
+
+def _find_rig(scene, cfg):
+    rig = cfg.target_rig
+    if rig is not None and rig.name in scene.objects:
+        return rig
+    for obj in scene.objects:
+        if obj.type == "ARMATURE" and "torso" in obj.pose.bones:
+            cfg.target_rig = obj
+            return obj
+    for obj in scene.objects:
+        if obj.type == "ARMATURE":
+            cfg.target_rig = obj
+            return obj
+    return None
+
 
 def _timer_tick():
-    global _TIMER_RUNNING, _DEMO_RUNNING
+    global _TIMER_RUNNING
     scene = getattr(bpy.context, "scene", None)
     if scene is None or not hasattr(scene, "mocap_studio"):
         return 0.05
-
     cfg = scene.mocap_studio
     if _DEMO_RUNNING:
         _BUS.push(demo_stream.make_demo_frame(time.time()))
 
     frames = _BUS.drain()
     if frames:
-        rig = cfg.target_rig
-        if rig is None:
-            for obj in scene.objects:
-                if obj.type == "ARMATURE" and "torso" in obj.pose.bones:
-                    cfg.target_rig = obj
-                    rig = obj
-                    break
-            if rig is None:
-                for obj in scene.objects:
-                    if obj.type == "ARMATURE":
-                        cfg.target_rig = obj
-                        rig = obj
-                        break
-
-        latest_pose_frame = None
-        for msg in frames:
-            mtype = msg.get("type")
-            if mtype == "cmd":
-                cmd = msg.get("cmd")
-                if cmd == "calibrate":
-                    _SOLVER.calibrate_next()
-                elif cmd == "record_toggle":
-                    cfg.recording = not cfg.recording
-                elif cmd == "reset_pose" and rig:
-                    _reset_rig_pose(rig)
-                elif cmd == "set_mode":
-                    new_mode = msg.get("mode", "")
-                    if new_mode in ("FULL", "UPPER", "HANDS", "FACE"):
-                        cfg.tracking_mode = new_mode
-            elif mtype == "frame":
-                if msg.get("calibrate"):
-                    _SOLVER.calibrate_next()
-                if msg.get("mode") in ("FULL", "UPPER", "HANDS", "FACE") and msg.get("mode_Explicit"):
-                    cfg.tracking_mode = msg["mode"]
-                latest_pose_frame = msg
-
-        if latest_pose_frame and rig:
-            _SOLVER.apply_frame(rig, latest_pose_frame, cfg)
-            if cfg.recording and cfg.auto_advance_frame:
-                scene.frame_set(scene.frame_current + 1)
+        rig = _find_rig(scene, cfg)
+        frame = _merge_frames(frames, cfg, rig)
+        if frame and rig and rig.mode in ("OBJECT", "POSE"):
+            rec_frame = None
+            if cfg.recording:
+                t = frame.get("t", 0) * 0.001
+                if _REC["t0"] is None:
+                    _REC["t0"] = t
+                    _REC["f0"] = scene.frame_current
+                    _REC["last"] = None
+                if cfg.record_timing == "REALTIME":
+                    fps = scene.render.fps / max(1e-6, scene.render.fps_base)
+                    f = _REC["f0"] + int(round((t - _REC["t0"]) * fps))
+                elif cfg.record_timing == "PACKET":
+                    f = scene.frame_current + (1 if _REC["last"] is not None else 0)
+                else:
+                    f = scene.frame_current
+                if f != scene.frame_current:
+                    scene.frame_current = f
+                rec_frame = f
+            t0 = time.perf_counter()
+            try:
+                _SOLVER.apply_frame(rig, frame, cfg)
+                if rec_frame is not None and (rec_frame != _REC["last"] or cfg.record_timing == "STATIC"):
+                    _SOLVER.insert_keyframes(rig, rec_frame, cfg.record_shapekeys)
+                    _REC["last"] = rec_frame
+            except Exception as ex:      # never kill the timer on a bad frame
+                _BUS.last_error = repr(ex)
+                print("[Mocap] solver error:", repr(ex))
+            dt = (time.perf_counter() - t0) * 1000.0
+            _STATS["solve_ms"] = _STATS["solve_ms"] * 0.9 + dt * 0.1
+            st = _SOLVER.stats
+            _STATS["parts"] = " ".join(p for p, on in (("Body", st.get("body")), ("Face", st.get("face")),
+                                                        ("Hands:" + st.get("hands", ""), bool(st.get("hands")))) if on)
+            _STATS["applied"] += 1
+            _STATS["last_apply"] = time.time()
 
         _update_status_payload(scene)
-
-        for win in bpy.context.window_manager.windows:
+        wm = bpy.context.window_manager
+        for win in wm.windows:
             for area in win.screen.areas:
-                if area.type in ("VIEW_3D", "DOPESHEET_EDITOR", "GRAPH_EDITOR"):
+                if area.type in ("VIEW_3D", "DOPESHEET_EDITOR", "GRAPH_EDITOR", "TIMELINE"):
                     area.tag_redraw()
 
     if (_SERVER and _SERVER.running) or _DEMO_RUNNING:
-        return 0.016
+        return 0.008 if frames else 0.016
     _TIMER_RUNNING = False
     return None
 
 
 def _ensure_timer():
     global _TIMER_RUNNING
-    if not _TIMER_RUNNING:
+    if not _TIMER_RUNNING or not bpy.app.timers.is_registered(_timer_tick):
         _TIMER_RUNNING = True
-        bpy.app.timers.register(_timer_tick, first_interval=0.016, persistent=True)
+        if not bpy.app.timers.is_registered(_timer_tick):
+            bpy.app.timers.register(_timer_tick, first_interval=0.016, persistent=True)
 
 
 def _reset_rig_pose(rig):
@@ -216,7 +352,22 @@ def _reset_rig_pose(rig):
         pb.rotation_euler = (0.0, 0.0, 0.0)
         pb.scale = (1.0, 1.0, 1.0)
     _SOLVER.reset_filters()
+    _SOLVER.last_mode = None
     _SOLVER.calibrate_next()
+
+
+def _new_take(scene, rig):
+    rig.animation_data_create()
+    n = 1
+    while bpy.data.actions.get("MocapTake_%03d" % n):
+        n += 1
+    act = bpy.data.actions.new("MocapTake_%03d" % n)
+    act.use_fake_user = True
+    rig.animation_data.action = act
+    scene.frame_current = scene.frame_start
+    _REC["t0"] = None
+    _REC["last"] = None
+    return act
 
 
 # ----------------------------------------------------------------------------- Operators
@@ -232,20 +383,21 @@ class MOCAP_OT_StartServer(bpy.types.Operator):
         if _SERVER and _SERVER.running:
             _SERVER.stop()
             _SERVER = None
-
         _LAST_IPS = server.local_ips()
         cert = key = None
         if cfg.use_https:
-            cert, key = certgen.ensure(_get_cert_dir(), _LAST_IPS)
-
-        _SERVER = server.MocapServer(_BUS, port=cfg.port, use_https=cfg.use_https, cert=cert, key=key)
+            try:
+                cert, key = certgen.ensure(_get_cert_dir(), _LAST_IPS)
+            except Exception as ex:
+                self.report({"ERROR"}, f"Could not create HTTPS certificate: {ex}")
+                return {"CANCELLED"}
         try:
+            _SERVER = server.MocapServer(_BUS, port=cfg.port, use_https=cfg.use_https, cert=cert, key=key)
             _SERVER.start()
         except OSError as ex:
             _SERVER = None
             self.report({"ERROR"}, f"Could not bind port {cfg.port}: {ex}")
             return {"CANCELLED"}
-
         _update_status_payload(context.scene)
         _ensure_timer()
         proto = "https" if cfg.use_https else "http"
@@ -265,6 +417,7 @@ class MOCAP_OT_StopServer(bpy.types.Operator):
             _SERVER.stop()
             _SERVER = None
         _BUS.clients.clear()
+        context.scene.mocap_studio.recording = False
         self.report({"INFO"}, "Mocap server stopped")
         return {"FINISHED"}
 
@@ -272,7 +425,7 @@ class MOCAP_OT_StopServer(bpy.types.Operator):
 class MOCAP_OT_SpawnRigify(bpy.types.Operator):
     bl_idname = "mocap.spawn_rigify"
     bl_label = "Build Ready Rigify Human"
-    bl_description = "Enable Rigify, add a Human MetaRig, generate the full Rigify control rig, and assign it as the active target"
+    bl_description = "Enable Rigify, add a Human MetaRig, generate the Rigify control rig and assign it as the target"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -281,10 +434,8 @@ class MOCAP_OT_SpawnRigify(bpy.types.Operator):
         if not hasattr(bpy.ops.object, "armature_human_metarig_add"):
             self.report({"ERROR"}, "Rigify add-on could not be enabled in this Blender build")
             return {"CANCELLED"}
-
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-
         before = set(bpy.data.objects)
         bpy.ops.object.armature_human_metarig_add()
         meta = context.active_object
@@ -295,13 +446,12 @@ class MOCAP_OT_SpawnRigify(bpy.types.Operator):
             if meta and meta is not rig:
                 meta.hide_set(True)
         except Exception as ex:
-            self.report({"WARNING"}, f"Rigify generate fallback to MetaRig ({ex})")
+            self.report({"WARNING"}, f"Rigify generate failed, using MetaRig ({ex})")
             rig = meta
-
         cfg = context.scene.mocap_studio
         cfg.target_rig = rig
         _SOLVER.inspect_rig(rig)
-        _SOLVER.configure_rig_switches(rig, cfg.limb_mode, cfg.tracking_mode)
+        _SOLVER.configure_rig_switches(rig, cfg.limb_mode, cfg.tracking_mode, force=True)
         self.report({"INFO"}, f"Target rig ready: {rig.name}")
         return {"FINISHED"}
 
@@ -309,7 +459,7 @@ class MOCAP_OT_SpawnRigify(bpy.types.Operator):
 class MOCAP_OT_Calibrate(bpy.types.Operator):
     bl_idname = "mocap.calibrate"
     bl_label = "Calibrate Neutral Pose"
-    bl_description = "Stand or sit facing the camera and click to set your current posture and head angle as neutral zero"
+    bl_description = "Face the camera in a neutral pose and click: sets camera yaw/pitch, head angle and shoulder neutral"
 
     def execute(self, context):
         _SOLVER.calibrate_next()
@@ -320,7 +470,7 @@ class MOCAP_OT_Calibrate(bpy.types.Operator):
 class MOCAP_OT_ResetPose(bpy.types.Operator):
     bl_idname = "mocap.reset_pose"
     bl_label = "Reset Rig to Rest Pose"
-    bl_description = "Clear all pose bone rotations and translations back to rest pose"
+    bl_description = "Clear all pose bone transforms back to rest pose"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -335,7 +485,7 @@ class MOCAP_OT_ResetPose(bpy.types.Operator):
 class MOCAP_OT_ToggleDemo(bpy.types.Operator):
     bl_idname = "mocap.toggle_demo"
     bl_label = "Toggle Built-in Demo Actor"
-    bl_description = "Stream synthetic motion directly into Rigify to test the rig in the selected Capture Mode without a phone"
+    bl_description = "Stream synthetic motion into the rig to test the selected Capture Mode without a phone"
 
     def execute(self, context):
         global _DEMO_RUNNING
@@ -352,22 +502,21 @@ class MOCAP_OT_ToggleDemo(bpy.types.Operator):
 class MOCAP_OT_OpenWebApp(bpy.types.Operator):
     bl_idname = "mocap.open_webapp"
     bl_label = "Open Studio in Local Browser"
-    bl_description = "Open the X-Ray Mocap Studio web app on this PC (starts the server automatically if needed)"
+    bl_description = "Open the tracker web app on this PC (starts the server if needed)"
 
     def execute(self, context):
         cfg = context.scene.mocap_studio
         if not (_SERVER and _SERVER.running):
             bpy.ops.mocap.start_server()
         proto = "https" if cfg.use_https else "http"
-        url = f"{proto}://localhost:{cfg.port}/"
-        webbrowser.open(url)
+        webbrowser.open(f"{proto}://localhost:{cfg.port}/")
         return {"FINISHED"}
 
 
 class MOCAP_OT_CopyURL(bpy.types.Operator):
     bl_idname = "mocap.copy_url"
     bl_label = "Copy Phone URL"
-    bl_description = "Copy the Wi-Fi URL for your mobile browser to the clipboard"
+    bl_description = "Copy the Wi-Fi URL for your phone browser to the clipboard"
 
     def execute(self, context):
         cfg = context.scene.mocap_studio
@@ -379,14 +528,76 @@ class MOCAP_OT_CopyURL(bpy.types.Operator):
         return {"FINISHED"}
 
 
-# ----------------------------------------------------------------------------- 3D Viewport N-Panel UI
+class MOCAP_OT_NewTake(bpy.types.Operator):
+    bl_idname = "mocap.new_take"
+    bl_label = "New Take"
+    bl_description = "Create a fresh action (MocapTake_###) on the rig and jump to the scene start frame"
+    bl_options = {"REGISTER", "UNDO"}
 
-class MOCAP_PT_MainPanel(bpy.types.Panel):
-    bl_label = "X-Ray Rigify Mocap Studio"
-    bl_idname = "MOCAP_PT_main_panel"
+    def execute(self, context):
+        rig = context.scene.mocap_studio.target_rig
+        if not rig:
+            self.report({"WARNING"}, "No target rig selected")
+            return {"CANCELLED"}
+        act = _new_take(context.scene, rig)
+        self.report({"INFO"}, f"New take: {act.name}")
+        return {"FINISHED"}
+
+
+class MOCAP_OT_UnlinkTake(bpy.types.Operator):
+    bl_idname = "mocap.unlink_take"
+    bl_label = "Unlink Take (Live Mode)"
+    bl_description = "Detach the current action from the rig so live streaming is not overridden by keyframes (the take is kept)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        cfg = context.scene.mocap_studio
+        rig = cfg.target_rig
+        cfg.recording = False
+        if rig and rig.animation_data:
+            rig.animation_data.action = None
+        return {"FINISHED"}
+
+
+# ----------------------------------------------------------------------------- UI
+
+class _MocapPanel:
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Mocap"
+
+
+class MOCAP_PT_Main(_MocapPanel, bpy.types.Panel):
+    bl_label = "X-Ray Mocap Studio v" + VERSION_STR
+    bl_idname = "MOCAP_PT_main_panel"
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.scene.mocap_studio
+        running = bool(_SERVER and _SERVER.running)
+        fps = _BUS.live_rate()
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        if running and fps > 0:
+            row.label(text=f"LIVE  {fps:.0f} FPS  |  solve {_STATS['solve_ms']:.1f} ms", icon="REC")
+        elif running:
+            row.label(text="Server running — waiting for phone", icon="TIME")
+        elif _DEMO_RUNNING:
+            row.label(text="Demo actor streaming", icon="PLAY")
+        else:
+            row.label(text="Offline — start the server below", icon="RADIOBUT_OFF")
+        if _STATS["parts"] and time.time() - _STATS["last_apply"] < 1.0:
+            col.label(text="Tracking: " + _STATS["parts"], icon="CHECKMARK")
+        r = layout.row(align=True)
+        r.scale_y = 1.3
+        r.operator("mocap.calibrate", icon="RECOVER_LAST", text="Calibrate")
+        r.prop(cfg, "recording", toggle=True, icon="REC" if cfg.recording else "RADIOBUT_OFF",
+               text="Recording" if cfg.recording else "Record")
+
+
+class MOCAP_PT_Server(_MocapPanel, bpy.types.Panel):
+    bl_label = "1. Phone Server"
+    bl_parent_id = "MOCAP_PT_main_panel"
 
     def draw(self, context):
         layout = self.layout
@@ -394,56 +605,58 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
         running = bool(_SERVER and _SERVER.running)
         ips = _LAST_IPS or server.local_ips()
         proto = "https" if cfg.use_https else "http"
-
-        # 1. Wireless Server
-        box = layout.box()
-        row = box.row(align=True)
-        row.label(text="1. Wireless Phone Server", icon="WORLD")
-        sub = box.row(align=True)
+        sub = layout.row(align=True)
         sub.enabled = not running
         sub.prop(cfg, "port")
         sub.prop(cfg, "use_https", text="HTTPS")
-
-        row = box.row(align=True)
+        row = layout.row(align=True)
         row.scale_y = 1.35
         if not running:
             row.operator("mocap.start_server", icon="PLAY", text="Start Mobile Server")
         else:
-            row.operator("mocap.stop_server", icon="PAUSE", text="Stop Server")
-            row.operator("mocap.open_webapp", icon="URL", text="Open PC View")
-
+            row.operator("mocap.stop_server", icon="PAUSE", text="Stop")
+            row.operator("mocap.open_webapp", icon="URL", text="Open on PC")
         if running:
-            ubox = box.box()
+            box = layout.box()
             for ip in ips[:3]:
-                url = f"{proto}://{ip}:{cfg.port}/"
-                r = ubox.row(align=True)
-                r.label(text=url, icon="LINKED")
-            r = ubox.row(align=True)
-            r.operator("mocap.copy_url", icon="COPYDOWN", text="Copy Phone URL")
-
-            fps = _BUS.live_rate()
+                box.label(text=f"{proto}://{ip}:{cfg.port}/", icon="LINKED")
+            box.operator("mocap.copy_url", icon="COPYDOWN", text="Copy Phone URL")
             clients = list(_BUS.clients.values())
-            srow = box.row()
             if clients:
-                srow.label(text=f"Connected: {clients[0]} ({fps:.0f} FPS)", icon="CHECKMARK")
+                for c in clients[:3]:
+                    layout.label(text=c, icon="CHECKMARK")
             else:
-                srow.label(text=f"Waiting for phone... ({ _BUS.received } pkts)", icon="TIME")
+                layout.label(text=f"Waiting for phone… ({_BUS.received} packets)", icon="TIME")
 
-        # 2. Rigify Target
-        rbox = layout.box()
-        rbox.label(text="2. Rigify Character Target", icon="ARMATURE_DATA")
-        rbox.prop(cfg, "target_rig", text="Rig")
-        row = rbox.row(align=True)
+
+class MOCAP_PT_Rig(_MocapPanel, bpy.types.Panel):
+    bl_label = "2. Character Rig"
+    bl_parent_id = "MOCAP_PT_main_panel"
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.scene.mocap_studio
+        layout.prop(cfg, "target_rig", text="Rig")
+        row = layout.row(align=True)
         row.operator("mocap.spawn_rigify", icon="OUTLINER_OB_ARMATURE", text="Generate Rigify Human")
-        row.operator("mocap.reset_pose", icon="LOOP_BACK", text="Reset Pose")
-        rbox.prop(cfg, "limb_mode", text="Limb Solver")
+        row.operator("mocap.reset_pose", icon="LOOP_BACK", text="Reset")
+        layout.prop(cfg, "limb_mode")
+        if cfg.target_rig:
+            info = _SOLVER.rest_cache.get(cfg.target_rig.name)
+            if info:
+                kind = "Rigify" if info["is_rigify"] else "MetaRig / generic"
+                layout.label(text=f"{kind}: {len(info['bones'])} body + {len(info['fingers'])} finger chains", icon="INFO")
 
-        # 3. Capture Mode & Channel Isolation
-        tbox = layout.box()
-        tbox.label(text="3. Capture Mode (Isolated)", icon="POSE_HLT")
-        tbox.prop(cfg, "tracking_mode", text="Mode")
 
-        col = tbox.column(align=True)
+class MOCAP_PT_Capture(_MocapPanel, bpy.types.Panel):
+    bl_label = "3. Capture"
+    bl_parent_id = "MOCAP_PT_main_panel"
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.scene.mocap_studio
+        layout.prop(cfg, "tracking_mode", text="Mode")
+        col = layout.column(align=True)
         if cfg.tracking_mode in ("FULL", "UPPER"):
             col.prop(cfg, "track_body")
             col.prop(cfg, "upper_body_only")
@@ -451,44 +664,110 @@ class MOCAP_PT_MainPanel(bpy.types.Panel):
                 col.prop(cfg, "root_motion")
                 if cfg.root_motion:
                     col.prop(cfg, "root_scale", slider=True)
-                col.prop(cfg, "floor_clamp")
+                    col.prop(cfg, "floor_clamp")
         col.prop(cfg, "track_hands")
+        if cfg.tracking_mode == "HANDS":
+            col.prop(cfg, "track_arms_with_hands")
         col.prop(cfg, "track_face")
-        if cfg.track_face:
-            col.prop(cfg, "drive_shapekeys")
-
-        tbox.separator()
-        col2 = tbox.column(align=True)
-        col2.prop(cfg, "mirror")
-        col2.prop(cfg, "smoothing", slider=True)
-        col2.prop(cfg, "influence", slider=True)
-
-        crow = tbox.row(align=True)
-        crow.scale_y = 1.25
-        crow.operator("mocap.calibrate", icon="RECOVER_LAST", text="Calibrate Zero Pose")
-        crow.operator(
-            "mocap.toggle_demo",
-            icon="OUTLINER_OB_CAMERA" if not _DEMO_RUNNING else "SNAP_FACE",
-            text="Stop Demo" if _DEMO_RUNNING else "Demo Actor",
-            depress=_DEMO_RUNNING,
-        )
-
-        # 4. Recording
-        kbox = layout.box()
-        kbox.label(text="4. Live Recording / Take Capture", icon="REC")
-        rrow = kbox.row(align=True)
-        rrow.scale_y = 1.35
-        rrow.prop(
-            cfg,
-            "recording",
-            toggle=True,
-            icon="REC" if cfg.recording else "RADIOBUT_OFF",
-            text="Recording Keyframes..." if cfg.recording else "Record Live Keyframes",
-        )
-        kbox.prop(cfg, "auto_advance_frame")
+        layout.separator()
+        col = layout.column(align=True)
+        col.prop(cfg, "mirror")
+        col.prop(cfg, "smooth_preset", text="Smoothing")
+        col.prop(cfg, "influence", slider=True)
+        row = layout.row(align=True)
+        row.scale_y = 1.2
+        row.operator("mocap.calibrate", icon="RECOVER_LAST", text="Calibrate Zero Pose")
+        row.operator("mocap.toggle_demo", icon="PAUSE" if _DEMO_RUNNING else "PLAY",
+                     text="Stop Demo" if _DEMO_RUNNING else "Demo Actor", depress=_DEMO_RUNNING)
 
 
-# ----------------------------------------------------------------------------- Registration
+class MOCAP_PT_Tuning(_MocapPanel, bpy.types.Panel):
+    bl_label = "4. Fine Tuning"
+    bl_parent_id = "MOCAP_PT_main_panel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.scene.mocap_studio
+        b = layout.box()
+        b.label(text="Smoothing (One-Euro + deadzone)", icon="MOD_SMOOTH")
+        c = b.column(align=True)
+        c.prop(cfg, "smooth_body", slider=True)
+        c.prop(cfg, "smooth_hands", slider=True)
+        c.prop(cfg, "smooth_face", slider=True)
+        b = layout.box()
+        b.label(text="Body", icon="ARMATURE_DATA")
+        c = b.column(align=True)
+        c.prop(cfg, "depth_trust", slider=True)
+        c.prop(cfg, "hip_strength", slider=True)
+        c.prop(cfg, "spine_strength", slider=True)
+        c.prop(cfg, "shoulder_strength", slider=True)
+        b = layout.box()
+        b.label(text="Hands", icon="VIEW_PAN")
+        c = b.column(align=True)
+        c.prop(cfg, "finger_strength", slider=True)
+        c.prop(cfg, "forearm_twist", slider=True)
+        c.prop(cfg, "wrist_limit", slider=True)
+        c.prop(cfg, "track_arms_with_hands")
+        b = layout.box()
+        b.label(text="Face", icon="USER")
+        c = b.column(align=True)
+        c.prop(cfg, "neck_share", slider=True)
+        c.prop(cfg, "face_gain", slider=True)
+        c.prop(cfg, "eye_gain", slider=True)
+        c.prop(cfg, "blink_gain", slider=True)
+        c.prop(cfg, "drive_shapekeys")
+        b = layout.box()
+        b.label(text="Lost Tracking", icon="GHOST_ENABLED")
+        c = b.column(align=True)
+        c.prop(cfg, "lost_hold_time")
+        c.prop(cfg, "lost_relax")
+
+
+class MOCAP_PT_Record(_MocapPanel, bpy.types.Panel):
+    bl_label = "5. Recording & Takes"
+    bl_parent_id = "MOCAP_PT_main_panel"
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.scene.mocap_studio
+        row = layout.row(align=True)
+        row.scale_y = 1.35
+        row.prop(cfg, "recording", toggle=True, icon="REC" if cfg.recording else "RADIOBUT_OFF",
+                 text=f"Recording… frame {context.scene.frame_current}" if cfg.recording else "Record Live Keyframes")
+        layout.prop(cfg, "record_timing")
+        layout.prop(cfg, "record_shapekeys")
+        row = layout.row(align=True)
+        row.operator("mocap.new_take", icon="ADD", text="New Take")
+        row.operator("mocap.unlink_take", icon="UNLINKED", text="Unlink")
+        take = _take_name(cfg.target_rig)
+        layout.label(text=f"Take: {take}" if take else "No take — live only", icon="ACTION")
+
+
+class MOCAP_PT_Diagnostics(_MocapPanel, bpy.types.Panel):
+    bl_label = "6. Diagnostics"
+    bl_parent_id = "MOCAP_PT_main_panel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column(align=True)
+        col.label(text=f"Packets received: {_BUS.received}")
+        col.label(text=f"Network rate: {_BUS.live_rate():.1f} /s")
+        col.label(text=f"Frames applied: {_STATS['applied']}")
+        col.label(text=f"Solver time: {_STATS['solve_ms']:.2f} ms")
+        if _SERVER and _SERVER.error:
+            col.label(text="Server: " + _SERVER.error[:60], icon="ERROR")
+        if getattr(_BUS, "last_error", ""):
+            col.label(text="Solver: " + _BUS.last_error[:60], icon="ERROR")
+        box = layout.box()
+        box.label(text="Low FPS? (laptops with NVIDIA GPUs)", icon="INFO")
+        for line in ("The web page shows which GPU the browser uses.",
+                     "If it says Intel/AMD integrated: Windows Settings >",
+                     "Display > Graphics > your browser > High performance.",
+                     "Also enable browser hardware acceleration."):
+            box.label(text=line)
+
 
 CLASSES = (
     MOCAP_PG_Settings,
@@ -500,7 +779,15 @@ CLASSES = (
     MOCAP_OT_ToggleDemo,
     MOCAP_OT_OpenWebApp,
     MOCAP_OT_CopyURL,
-    MOCAP_PT_MainPanel,
+    MOCAP_OT_NewTake,
+    MOCAP_OT_UnlinkTake,
+    MOCAP_PT_Main,
+    MOCAP_PT_Server,
+    MOCAP_PT_Rig,
+    MOCAP_PT_Capture,
+    MOCAP_PT_Tuning,
+    MOCAP_PT_Record,
+    MOCAP_PT_Diagnostics,
 )
 
 
@@ -511,11 +798,14 @@ def register():
 
 
 def unregister():
-    global _SERVER, _DEMO_RUNNING
+    global _SERVER, _DEMO_RUNNING, _TIMER_RUNNING
     _DEMO_RUNNING = False
     if _SERVER:
         _SERVER.stop()
         _SERVER = None
+    if bpy.app.timers.is_registered(_timer_tick):
+        bpy.app.timers.unregister(_timer_tick)
+    _TIMER_RUNNING = False
     if hasattr(bpy.types.Scene, "mocap_studio"):
         del bpy.types.Scene.mocap_studio
     for cls in reversed(CLASSES):

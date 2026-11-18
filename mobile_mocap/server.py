@@ -1,6 +1,7 @@
 """Tiny threaded HTTPS + WebSocket server (standard library only).
 
 * GET  /          -> the phone tracker page (web/index.html)
+* GET  /<asset>   -> whitelisted static assets from web/ (app.js, app.css, anatomy data), gzip + cached
 * GET  /ws        -> WebSocket; the phone streams one JSON message per video frame
 * POST /frame     -> fallback transport if WebSockets are blocked (same JSON)
 * GET  /status    -> JSON status
@@ -11,6 +12,7 @@ Blender's main thread drains the bus from a timer, so no bpy calls happen here.
 
 import base64
 import collections
+import gzip
 import hashlib
 import json
 import os
@@ -23,6 +25,28 @@ import time
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+# Only these files are ever served (no path traversal possible).
+STATIC_FILES = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "app.css": "text/css; charset=utf-8",
+    "anatomy.json": "application/json",
+    "anatomy.bin": "application/octet-stream",
+}
+_STATIC_CACHE = {}       # name -> (mtime, raw bytes, gzip bytes)
+
+
+def _load_static(name):
+    path = os.path.join(WEB_DIR, name)
+    mtime = os.path.getmtime(path)
+    ent = _STATIC_CACHE.get(name)
+    if ent is None or ent[0] != mtime:
+        with open(path, "rb") as f:
+            raw = f.read()
+        ent = (mtime, raw, gzip.compress(raw, 6))
+        _STATIC_CACHE[name] = ent
+    return ent
+
 
 class FrameBus:
     """Thread-safe queue from network threads to Blender's main thread."""
@@ -34,6 +58,7 @@ class FrameBus:
         self.received = 0
         self.last_rx = 0.0
         self.clients = {}                    # id -> description
+        self.last_error = ""
         self._rate_t = time.time()
         self._rate_n = 0
         self.rate = 0.0
@@ -149,6 +174,10 @@ class MocapServer:
                 continue
             except OSError:
                 break
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle delay on tiny frames
+            except OSError:
+                pass
             threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
 
     # ------------------------------------------------------------------ connection
@@ -183,8 +212,9 @@ class MocapServer:
                     cid = self._register_client(addr, hdr)
                     self._websocket(conn, hdr, cid)
                     return
-                if req["method"] == "GET" and path in ("/", "/index.html"):
-                    self._serve_file(conn, "index.html", "text/html; charset=utf-8")
+                name = path.lstrip("/") or "index.html"
+                if req["method"] == "GET" and name in STATIC_FILES:
+                    self._serve_file(conn, name, hdr)
                 elif req["method"] == "GET" and path == "/status":
                     self._send_http(conn, 200, json.dumps(self.bus.status).encode(), "application/json")
                 elif req["method"] == "POST" and path == "/frame":
@@ -250,16 +280,23 @@ class MocapServer:
         return {"method": parts[0].upper(), "path": parts[1], "headers": headers, "body": bytes(body[:length])}
 
     def _send_http(self, conn, code, body, ctype, extra=""):
-        reason = {200: "OK", 204: "No Content", 301: "Moved Permanently", 404: "Not Found"}.get(code, "OK")
-        head = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
+        reason = {200: "OK", 204: "No Content", 301: "Moved Permanently", 404: "Not Found", 304: "Not Modified"}.get(code, "OK")
+        head = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-cache\r\n"
                 "Access-Control-Allow-Origin: *\r\n%s\r\n") % (code, reason, ctype, len(body), extra)
         conn.sendall(head.encode("latin-1") + body)
 
-    def _serve_file(self, conn, name, ctype):
-        path = os.path.join(WEB_DIR, name)
-        with open(path, "rb") as f:
-            body = f.read()
-        self._send_http(conn, 200, body, ctype)
+    def _serve_file(self, conn, name, hdr):
+        mtime, raw, gz = _load_static(name)
+        ctype = STATIC_FILES[name]
+        etag = '"%x-%x"' % (int(mtime), len(raw))
+        if hdr.get("if-none-match", "") == etag:
+            self._send_http(conn, 304, b"", ctype, extra="ETag: %s\r\n" % etag)
+            return
+        extra = "ETag: %s\r\nVary: Accept-Encoding\r\n" % etag
+        if "gzip" in hdr.get("accept-encoding", "") and len(gz) < len(raw):
+            self._send_http(conn, 200, gz, ctype, extra=extra + "Content-Encoding: gzip\r\n")
+        else:
+            self._send_http(conn, 200, raw, ctype, extra=extra)
 
     def _accept_message(self, payload):
         try:

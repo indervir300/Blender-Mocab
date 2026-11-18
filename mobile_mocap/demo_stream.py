@@ -73,24 +73,27 @@ def make_demo_frame(t=None):
     set_pt(30, -0.11, 0.86 - 0.06 * max(0.0, -step), 0.07)
     set_pt(32, -0.11, 0.86 - 0.06 * max(0.0, -step), -0.09)
 
-    # 21-point hands (finger curl wave)
-    def make_hand(sign_x, phase):
+    # 21-point hands in MediaPipe hand-world coords (palm facing the camera, fingers up).
+    # "L" = the performer's LEFT hand: seen un-mirrored its thumb sits toward image -X.
+    def make_hand(side, phase):
+        s = 1.0 if side == "L" else -1.0
         pts = [[0.0, 0.0, 0.0] for _ in range(21)]
-        curl = 0.35 + 0.35 * math.sin(t * 2.6 + phase)
-        # Thumb (1..4)
+        curl = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(t * 2.6 + phase))
+        # Thumb (1..4): out toward the thumb side, curling across the palm (toward camera = -Z)
+        tc = 0.4 * curl
         for j in range(1, 5):
-            pts[j] = [sign_x * (0.02 + 0.018 * j), -0.015 * j, -0.012 * j * curl]
-        # 4 fingers (5..20)
-        for f_idx, x_off in enumerate((0.03, 0.01, -0.01, -0.03)):
+            pts[j] = [-s * (0.022 + 0.017 * j) + s * 0.012 * j * tc, -0.012 * j, -0.010 * j * (0.5 + tc)]
+        # 4 fingers (5..20): index nearest the thumb
+        for f_idx, x_off in enumerate((-0.03, -0.01, 0.01, 0.03)):
             base = 5 + f_idx * 4
-            pts[base] = [sign_x * x_off, -0.08, 0.0]
+            pts[base] = [s * x_off, -0.08, 0.0]
             y, z = -0.08, 0.0
             ang = 0.0
             for seg in range(1, 4):
-                ang += curl * 0.55
+                ang += curl * (0.45 + 0.1 * seg)
                 y += -0.024 * math.cos(ang)
-                z += -0.024 * math.sin(ang)
-                pts[base + seg] = [sign_x * x_off, y, z]
+                z += -0.024 * math.sin(ang)          # palm faces camera -> flexion moves toward -Z
+                pts[base + seg] = [s * x_off, y, z]
         flat = []
         for p in pts:
             flat.extend(p)
@@ -124,6 +127,10 @@ def make_demo_frame(t=None):
         "type": "frame",
         "t": int(t * 1000),
         "pose": {"w": w, "s": s, "v": v, "has_face": True},
-        "hands": {"L": make_hand(1.0, 0.0), "R": make_hand(-1.0, 1.2)},
+        "hands": {"L": make_hand("L", 0.0), "R": make_hand("R", 1.2)},
+        "hs": {
+            "L": [0.68 + 0.08 * math.sin(t * 0.9), 0.45 + 0.10 * math.sin(t * 1.3), 0.08],
+            "R": [0.32 + 0.08 * math.cos(t * 0.8), 0.50 + 0.08 * math.cos(t * 1.1), 0.08],
+        },
         "face": {"m": face_m, "b": face_b},
     }
