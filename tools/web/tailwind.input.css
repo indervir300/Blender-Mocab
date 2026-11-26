@@ -15,9 +15,8 @@
 
 @layer components {
   .stage { aspect-ratio: var(--ar, 1.3333); max-height: calc(100vh - 230px); width: min(100%, calc((100vh - 230px) * var(--ar, 1.3333))); }
-  @media (max-width: 1023px) { .stage { max-height: 62vh; width: min(100%, calc(62vh * var(--ar, 1.3333))); } }
+  @media (max-width: 1023px) { .stage { max-height: 58vh; width: min(100%, calc(58vh * var(--ar, 1.3333))); } }
   .stage #video { transform: scaleX(var(--flip, -1)); }
-  .stage #shade, .stage #gl { transform: scaleX(var(--flip, -1)); }
 
   .pill { @apply inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-ink-900/80 px-2.5 py-1 font-medium text-slate-200; }
   .dot { @apply inline-block h-2 w-2 shrink-0 rounded-full bg-slate-500; }

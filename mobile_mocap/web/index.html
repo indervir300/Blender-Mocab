@@ -5,39 +5,38 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#07090f">
-  <title>X-Ray Mocap Studio</title>
+  <title>Mocap Studio — Live to Blender</title>
   <link rel="stylesheet" href="app.css">
 </head>
 
 <body class="h-full bg-ink-950 text-slate-100 antialiased selection:bg-cyan-400/30">
   <!-- ============================== Header ============================== -->
-  <header class="sticky top-0 z-30 border-b border-white/5 bg-ink-950/85 backdrop-blur">
-    <div class="mx-auto flex max-w-[1600px] items-center gap-3 px-4 py-2.5">
+  <header class="sticky top-0 z-30 border-b border-white/5 bg-ink-950/90 backdrop-blur">
+    <div class="mx-auto flex max-w-[1520px] items-center gap-3 px-4 py-2.5">
       <div class="flex items-center gap-2.5">
         <div class="grid h-8 w-8 place-items-center rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-500 shadow-glow">
           <svg viewBox="0 0 24 24" class="h-5 w-5 text-ink-950" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="4.5" r="2"/><path d="M12 7v6m0 0-3 7m3-7 3 7M6 10l6-1.5L18 10"/></svg>
         </div>
         <div class="leading-tight">
-          <div class="text-sm font-semibold tracking-wide">X-Ray Mocap Studio</div>
-          <div class="text-[11px] text-slate-400">Live to Blender · <span id="ver">v3.0.0</span></div>
+          <div class="text-sm font-semibold tracking-wide">Mocap Studio</div>
+          <div class="text-[11px] text-slate-400">Live to Blender · <span id="ver">v3.2.0</span></div>
         </div>
       </div>
+
       <div class="ml-auto flex flex-wrap items-center justify-end gap-2 text-xs">
         <span class="pill" id="pillWs"><span class="dot" id="wsdot"></span><span id="wstext">Connecting…</span></span>
-        <span class="pill hidden sm:inline-flex" id="pillRig"><svg class="h-3.5 w-3.5 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M5 8h14M7 21l5-6 5 6"/></svg><span id="rigtext">No rig</span></span>
+        <span class="pill hidden sm:inline-flex" id="pillRig"><span class="text-slate-400">Rig:</span><span id="rigtext">None</span></span>
         <span class="pill"><span class="font-mono tabular-nums" id="fpsbadge">0</span><span class="text-slate-400">FPS</span></span>
         <span class="pill hidden" id="pillRec"><span class="dot rec"></span><span id="rectext">REC</span></span>
       </div>
     </div>
   </header>
 
-  <main class="mx-auto grid max-w-[1600px] gap-4 px-3 pb-28 pt-3 sm:px-4 lg:grid-cols-[minmax(0,1fr)_400px] lg:pb-6">
-    <!-- ============================== Stage ============================== -->
+  <main class="mx-auto grid max-w-[1520px] gap-4 px-3 pb-24 pt-3 sm:px-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:pb-6">
+    <!-- ============================== Stage Column ============================== -->
     <section class="flex min-w-0 flex-col gap-3">
       <div id="stage" class="stage relative mx-auto w-full overflow-hidden rounded-2xl border border-white/10 bg-[radial-gradient(ellipse_at_50%_40%,#131a2b,#05070c_75%)] shadow-2xl shadow-black/60">
-        <video id="video" playsinline muted autoplay class="absolute inset-0 h-full w-full object-cover"></video>
-        <canvas id="shade" class="pointer-events-none absolute inset-0 h-full w-full"></canvas>
-        <canvas id="gl" class="pointer-events-none absolute inset-0 h-full w-full"></canvas>
+        <video id="video" playsinline muted class="absolute inset-0 h-full w-full object-contain"></video>
         <canvas id="hud" class="pointer-events-none absolute inset-0 h-full w-full"></canvas>
 
         <!-- live part chips -->
@@ -47,105 +46,143 @@
           <span class="chip" id="chipHandR"><i></i>Hand R</span>
           <span class="chip" id="chipFace"><i></i>Face</span>
         </div>
-        <div class="pointer-events-none absolute right-3 top-3 hidden flex-col items-end gap-1 font-mono text-[10px] text-slate-300/90 sm:flex" id="msbox">
-          <span id="msPose">pose –</span><span id="msFace">face –</span><span id="msHand">hands –</span><span id="msRender">render –</span>
+
+        <!-- source badge -->
+        <div class="pointer-events-none absolute right-3 top-3 flex items-center gap-1.5">
+          <span id="sourceBadge" class="hidden rounded-full border border-white/15 bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200 backdrop-blur-sm">LIVE</span>
         </div>
-        <div id="countdown" hidden class="absolute inset-0 grid place-items-center bg-black/40 text-8xl font-bold text-white drop-shadow-[0_0_30px_rgba(34,211,238,.6)]">3</div>
+
+        <!-- drag & drop overlay -->
+        <div id="dropOverlay" hidden class="pointer-events-none absolute inset-0 z-20 grid place-items-center bg-cyan-950/75 backdrop-blur-sm">
+          <div class="rounded-2xl border-2 border-dashed border-cyan-300/70 px-8 py-6 text-center">
+            <div class="text-lg font-semibold text-white">Drop video to live capture</div>
+            <div class="mt-1 text-xs text-cyan-200">MP4, WebM, MOV — streams directly to Blender</div>
+          </div>
+        </div>
+
+        <!-- countdown -->
+        <div id="countdown" hidden class="absolute inset-0 z-20 grid place-items-center bg-black/45 text-8xl font-bold text-white drop-shadow-[0_0_30px_rgba(34,211,238,.6)]">3</div>
 
         <!-- intro -->
-        <div id="intro" class="absolute inset-0 grid place-items-center overflow-y-auto bg-ink-950/80 p-4 backdrop-blur-sm">
-          <div class="w-full max-w-lg text-center">
+        <div id="intro" class="absolute inset-0 z-10 grid place-items-center overflow-y-auto bg-ink-950/85 p-4 backdrop-blur-sm">
+          <div class="w-full max-w-xl text-center">
             <div class="mx-auto mb-3 inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium uppercase tracking-widest text-cyan-300">Suit-free motion capture</div>
-            <h1 class="text-2xl font-bold sm:text-3xl">Stream your body, hands &amp; face<br class="hidden sm:block"> into Blender</h1>
-            <p class="mx-auto mt-2 max-w-md text-sm text-slate-400">Pick a capture mode below, then start the camera. Only the trackers needed for that mode run, so FPS stays high.</p>
-            <div id="gpuIntro" class="mx-auto mt-4 hidden max-w-md rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-left text-xs text-amber-200"></div>
-            <div class="mt-5 grid gap-2 sm:grid-cols-3">
+            <h1 class="text-2xl font-bold sm:text-3xl">Capture from Camera or Video<br class="hidden sm:block"> Live into Blender</h1>
+            <p class="mx-auto mt-2 max-w-md text-sm text-slate-400">Stream real-time body, hands, and facial motion from your webcam, phone, or any pre-recorded video file.</p>
+            <div class="mt-5 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
               <button class="btn-primary" id="start" type="button">
-                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 10l4.5-2.5v9L15 14M4 7h11v10H4z"/></svg>Front camera</button>
-              <button class="btn-secondary" id="startRear" type="button">Rear camera</button>
-              <button class="btn-secondary" id="startDemo" type="button">Demo actor</button>
+                <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 10l4.5-2.5v9L15 14M4 7h11v10H4z"/></svg>Front Cam</button>
+              <button class="btn-secondary" id="startRear" type="button">Rear Cam</button>
+              <button class="btn-accent" id="startVideo" type="button">
+                <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M7 10l5-5 5 5M12 5v11"/></svg>Load Video</button>
+              <button class="btn-secondary" id="startDemo" type="button">Demo Actor</button>
             </div>
-            <p class="mt-3 text-[11px] text-slate-500">Tip: full body needs head-to-ankles in frame. Desk capture works best in <b class="text-slate-300">Upper Body</b> mode.</p>
+            <p class="mt-3 text-[11px] text-slate-500">Drag &amp; drop any video file here anytime to live-capture it into Blender.</p>
           </div>
         </div>
       </div>
 
-      <!-- mode bar -->
-      <div class="grid grid-cols-2 gap-2 sm:grid-cols-4" id="modebar">
-        <button class="mode" data-mode="FACE" type="button"><span class="mode-t">Face &amp; Head</span><span class="mode-s">52 ARKit shapes</span></button>
-        <button class="mode" data-mode="HANDS" type="button"><span class="mode-t">Hands &amp; Fingers</span><span class="mode-s">2 × 21 points</span></button>
-        <button class="mode" data-mode="UPPER" type="button"><span class="mode-t">Upper Body</span><span class="mode-s">Desk / seated</span></button>
-        <button class="mode" data-mode="FULL" type="button"><span class="mode-t">Full Body</span><span class="mode-s">Head to toes</span></button>
+      <!-- hidden file input for video upload -->
+      <input type="file" id="videoFileInput" accept="video/*" class="hidden">
+
+      <!-- ============================== Video Transport Bar ============================== -->
+      <div id="videoBar" hidden class="rounded-2xl border border-cyan-400/20 bg-ink-900/85 p-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="btn-primary !px-3 !py-1.5 text-xs" id="vPlayBtn" type="button">Play</button>
+          <button class="btn-ghost !px-2.5 !py-1.5 text-xs" id="vRestartBtn" type="button" title="Restart from 0:00">Restart</button>
+          <div class="flex min-w-[140px] flex-1 items-center gap-2.5 px-1">
+            <span id="vTimeCur" class="font-mono text-[11px] tabular-nums text-slate-300">0:00</span>
+            <input id="vSeek" type="range" min="0" max="100" step="0.01" value="0" class="flex-1">
+            <span id="vTimeDur" class="font-mono text-[11px] tabular-nums text-slate-400">0:00</span>
+          </div>
+          <select id="vSpeed" class="!w-auto !py-1 text-xs" title="Playback speed">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1×</option>
+          </select>
+          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-ink-800 px-2.5 py-1 text-xs text-slate-300">
+            <input type="checkbox" id="vLoop" checked class="h-3.5 w-3.5 accent-cyan-400">Loop
+          </label>
+          <button class="btn-rec !px-3 !py-1.5 text-xs" id="vRecTakeBtn" type="button" title="Restart video, create a new Blender take, record until end">
+            <span class="dot rec"></span>Record Video to Take
+          </button>
+          <button class="btn-ghost !px-2.5 !py-1.5 text-xs" id="vChangeBtn" type="button">Load Video</button>
+          <button class="btn-ghost !px-2.5 !py-1.5 text-xs" id="vToCamBtn" type="button">Camera</button>
+        </div>
       </div>
 
-      <!-- quick actions (desktop) -->
+      <!-- ============================== Capture Mode Bar ============================== -->
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-4" id="modebar">
+        <button class="mode" data-mode="FULL" type="button"><span class="mode-t">Full Body</span><span class="mode-s">Head to toes</span></button>
+        <button class="mode" data-mode="UPPER" type="button"><span class="mode-t">Upper Body</span><span class="mode-s">Seated / desk</span></button>
+        <button class="mode" data-mode="HANDS" type="button"><span class="mode-t">Hands &amp; Fingers</span><span class="mode-s">2 × 21 points</span></button>
+        <button class="mode" data-mode="FACE" type="button"><span class="mode-t">Face &amp; Head</span><span class="mode-s">52 ARKit shapes</span></button>
+      </div>
+
+      <!-- ============================== Quick Actions (Desktop) ============================== -->
       <div class="hidden flex-wrap gap-2 lg:flex">
         <button class="btn-accent" data-act="calib" type="button">Calibrate <kbd>C</kbd></button>
         <button class="btn-rec" data-act="rec" type="button"><span class="dot rec"></span><span class="rec-label">Record</span> <kbd>R</kbd></button>
-        <button class="btn-ghost" data-act="take" type="button">New take</button>
-        <button class="btn-ghost" data-act="flip" type="button">Switch camera</button>
-        <button class="btn-ghost" data-act="reset" type="button">Reset rig</button>
+        <button class="btn-ghost" data-act="take" type="button">New Take</button>
+        <button class="btn-ghost" data-act="loadVideo" type="button">Load Video</button>
+        <button class="btn-ghost" data-act="flip" type="button">Switch Camera</button>
+        <button class="btn-ghost" data-act="reset" type="button">Reset Rig</button>
         <button class="btn-ghost" data-act="full" type="button">Fullscreen <kbd>F</kbd></button>
       </div>
-      <div id="status" class="rounded-xl border border-white/5 bg-ink-900/70 px-4 py-2.5 text-sm text-slate-300">Tap a camera button to begin tracking and streaming to Blender.</div>
+
+      <div id="status" class="rounded-xl border border-white/5 bg-ink-900/70 px-4 py-2.5 text-sm text-slate-300">Choose Camera, Load Video, or Demo Actor to start streaming to Blender.</div>
     </section>
 
     <!-- ============================== Sidebar ============================== -->
     <aside class="flex min-w-0 flex-col gap-3">
-      <nav class="grid grid-cols-4 gap-1 rounded-xl border border-white/5 bg-ink-900/70 p-1 text-xs font-medium" id="tabs">
+      <nav class="grid grid-cols-2 gap-1 rounded-xl border border-white/5 bg-ink-900/70 p-1 text-xs font-medium" id="tabs">
         <button class="tab" data-tab="capture" type="button">Capture</button>
-        <button class="tab" data-tab="perf" type="button">Performance</button>
-        <button class="tab" data-tab="xray" type="button">X-Ray</button>
-        <button class="tab" data-tab="data" type="button">Telemetry</button>
+        <button class="tab" data-tab="settings" type="button">Settings &amp; Stats</button>
       </nav>
 
-      <!-- ---------- Capture tab ---------- -->
+      <!-- ---------- Capture Tab ---------- -->
       <div class="tabpane flex flex-col gap-3" data-pane="capture">
         <div class="card">
-          <h3 class="card-h">Tracking channels</h3>
+          <h3 class="card-h">Tracking Channels</h3>
           <div class="grid grid-cols-1 gap-2">
             <label class="toggle"><input type="checkbox" id="T_body"><span class="sw"></span><span><b>Body</b><small>33 landmarks · spine, arms, legs</small></span></label>
             <label class="toggle"><input type="checkbox" id="T_hands"><span class="sw"></span><span><b>Hands</b><small>2 × 21 landmarks · 30 finger bones</small></span></label>
-            <label class="toggle"><input type="checkbox" id="T_face"><span class="sw"></span><span><b>Face</b><small>478 landmarks · 52 blendshapes · head pose</small></span></label>
-            <label class="toggle"><input type="checkbox" id="T_mirror"><span class="sw"></span><span><b>Mirror (selfie)</b><small>Your right side drives the character's left</small></span></label>
+            <label class="toggle"><input type="checkbox" id="T_face"><span class="sw"></span><span><b>Face</b><small>478 landmarks · 52 blendshapes</small></span></label>
+            <label class="toggle"><input type="checkbox" id="T_mirror"><span class="sw"></span><span><b>Mirror (Selfie)</b><small>Right side drives character's left</small></span></label>
           </div>
         </div>
+
         <div class="card">
           <h3 class="card-h">Session</h3>
           <div class="grid grid-cols-2 gap-2">
             <button class="btn-accent" data-act="calib" type="button">Calibrate (3 s)</button>
             <button class="btn-rec" data-act="rec" type="button"><span class="dot rec"></span><span class="rec-label">Record</span></button>
-            <button class="btn-ghost" data-act="take" type="button">New take</button>
-            <button class="btn-ghost" data-act="reset" type="button">Reset rig</button>
+            <button class="btn-ghost" data-act="take" type="button">New Take</button>
+            <button class="btn-ghost" data-act="reset" type="button">Reset Rig</button>
           </div>
           <div class="mt-3 grid grid-cols-2 gap-3 text-xs">
             <label class="field"><span>Record countdown</span>
               <select id="recCountdown"><option value="0">Off</option><option value="3">3 seconds</option><option value="5">5 seconds</option></select></label>
             <label class="field"><span>Overlay</span>
-              <select id="overlay"><option value="all">Skeleton + hands + face</option><option value="body">Skeleton only</option><option value="none">None (fastest)</option></select></label>
+              <select id="overlay"><option value="all">Skeleton + hands + face</option><option value="body">Skeleton only</option><option value="none">Off (fastest)</option></select></label>
           </div>
-          <p class="mt-3 text-[11px] leading-relaxed text-slate-500">Calibrate while standing or sitting square to the camera in a relaxed pose. It removes camera tilt and turn, so torso, arms and hands line up.</p>
         </div>
+
         <div class="card">
-          <h3 class="card-h">Keyboard</h3>
+          <h3 class="card-h">Shortcuts</h3>
           <div class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-slate-400">
             <span><kbd>C</kbd> Calibrate</span><span><kbd>R</kbd> Record</span>
-            <span><kbd>M</kbd> Mirror</span><span><kbd>F</kbd> Fullscreen</span>
-            <span><kbd>1</kbd>–<kbd>4</kbd> Modes</span><span><kbd>H</kbd> Hide overlay</span>
+            <span><kbd>Space</kbd> Play / Pause</span><span><kbd>M</kbd> Mirror</span>
+            <span><kbd>1</kbd>–<kbd>4</kbd> Modes</span><span><kbd>H</kbd> Overlay</span>
           </div>
         </div>
       </div>
 
-      <!-- ---------- Performance tab ---------- -->
-      <div class="tabpane hidden flex-col gap-3" data-pane="perf">
-        <div class="card" id="gpuCard">
-          <h3 class="card-h">Graphics adapter</h3>
-          <div class="font-mono text-xs text-slate-300 break-words" id="gpuName">Detecting…</div>
-          <div class="mt-2 flex flex-wrap gap-1.5 text-[11px]" id="delegates"></div>
-          <div id="gpuWarn" class="mt-3 hidden rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs leading-relaxed text-amber-200"></div>
-        </div>
+      <!-- ---------- Settings & Stats Tab ---------- -->
+      <div class="tabpane hidden flex-col gap-3" data-pane="settings">
         <div class="card">
-          <h3 class="card-h">Speed vs quality</h3>
+          <h3 class="card-h">Tracking Quality</h3>
           <div class="seg" id="profile">
             <button data-v="quality" type="button">Quality</button>
             <button data-v="balanced" type="button">Balanced</button>
@@ -154,115 +191,51 @@
           <p class="mt-2 text-[11px] leading-relaxed text-slate-500" id="profileHelp"></p>
           <div class="mt-3 grid grid-cols-2 gap-3 text-xs">
             <label class="field"><span>Body model</span>
-              <select id="poseModel"><option value="lite">Lite (fastest)</option><option value="full">Full (accurate)</option><option value="heavy">Heavy (best, GPU only)</option></select></label>
-            <label class="field"><span>Camera</span>
+              <select id="poseModel"><option value="lite">Lite (fastest)</option><option value="full">Full (accurate)</option><option value="heavy">Heavy (best)</option></select></label>
+            <label class="field"><span>Camera res</span>
               <select id="camRes"><option value="480">640 × 480</option><option value="720">1280 × 720</option><option value="1080">1920 × 1080</option></select></label>
             <label class="field"><span>Camera FPS</span>
-              <select id="camFps"><option value="30">30</option><option value="60">60 (if supported)</option></select></label>
-            <label class="field"><span>Render scale</span>
-              <select id="dpr"><option value="1">1× (fastest)</option><option value="1.5">1.5×</option><option value="2">2× (sharpest)</option></select></label>
+              <select id="camFps"><option value="30">30</option><option value="60">60</option></select></label>
           </div>
         </div>
+
         <div class="card">
-          <h3 class="card-h">Live timing</h3>
-          <div class="space-y-2 text-xs" id="bars">
+          <h3 class="card-h">Performance</h3>
+          <div class="space-y-2 text-xs">
             <div class="bar"><span>Body</span><div><i id="barPose"></i></div><b id="valPose">–</b></div>
             <div class="bar"><span>Face</span><div><i id="barFace"></i></div><b id="valFace">–</b></div>
             <div class="bar"><span>Hands</span><div><i id="barHand"></i></div><b id="valHand">–</b></div>
             <div class="bar"><span>Render</span><div><i id="barRender"></i></div><b id="valRender">–</b></div>
           </div>
           <div class="mt-3 grid grid-cols-3 gap-2 text-center text-xs">
-            <div class="stat"><b id="statCam">–</b><span>camera fps</span></div>
-            <div class="stat"><b id="statTrack">–</b><span>tracking fps</span></div>
-            <div class="stat"><b id="statSolve">–</b><span>Blender ms</span></div>
+            <div class="stat"><b id="statCam">–</b><span>input fps</span></div>
+            <div class="stat"><b id="statTrack">–</b><span>track fps</span></div>
+            <div class="stat"><b id="statSolve">–</b><span>solve ms</span></div>
           </div>
         </div>
-      </div>
 
-      <!-- ---------- X-Ray tab ---------- -->
-      <div class="tabpane hidden flex-col gap-3" data-pane="xray">
         <div class="card">
-          <h3 class="card-h">Anatomy layers <span class="ml-auto text-[10px] font-normal normal-case text-slate-500" id="xrayState">not loaded</span></h3>
-          <div class="mb-3 flex flex-wrap gap-1.5">
-            <button class="chipbtn" data-preset="none" type="button">Off</button>
-            <button class="chipbtn" data-preset="skull" type="button">Skull</button>
-            <button class="chipbtn" data-preset="brain" type="button">Brain</button>
-            <button class="chipbtn" data-preset="muscles" type="button">Muscles</button>
-            <button class="chipbtn" data-preset="all" type="button">Everything</button>
-          </div>
-          <div class="grid grid-cols-2 gap-2 text-xs">
-            <label class="check"><input type="checkbox" id="L_skull"><i class="bg-sky-200"></i>Skull</label>
-            <label class="check"><input type="checkbox" id="L_brain"><i class="bg-pink-300"></i>Brain</label>
-            <label class="check"><input type="checkbox" id="L_muscles"><i class="bg-red-400"></i>Muscles</label>
-            <label class="check"><input type="checkbox" id="L_eyes"><i class="bg-yellow-200"></i>Eyes</label>
-            <label class="check"><input type="checkbox" id="L_outline"><i class="bg-blue-400"></i>Head outline</label>
-            <label class="check"><input type="checkbox" id="L_hands"><i class="bg-sky-100"></i>Hand bones</label>
-          </div>
-          <label class="check mt-3 text-xs"><input type="checkbox" id="labels">Show anatomy labels</label>
-          <p class="mt-2 text-[11px] text-slate-500">The 3D anatomy (2 MB) only downloads and renders when a layer is on. Turn everything off for maximum FPS.</p>
-        </div>
-        <div class="card">
-          <h3 class="card-h">Look</h3>
-          <div class="seg mb-3" id="style">
-            <button data-style="xray" type="button">X-ray</button>
-            <button data-style="solid" type="button">Solid</button>
-          </div>
-          <div class="space-y-2.5 text-xs">
-            <label class="range"><span>Brightness</span><input id="bright" type="range" min="0.3" max="2.2" step="0.01"></label>
-            <label class="range"><span>Real camera feed</span><input id="real" type="range" min="0" max="1" step="0.01"></label>
-            <label class="range"><span>Edge feather <b id="featherv"></b></span><input id="feather" type="range" min="0" max="1" step="0.01"></label>
-            <label class="field"><span>Reveal</span>
-              <select id="reveal">
-                <option value="whole">Whole head</option><option value="left">Left half only</option><option value="right">Right half only</option>
-                <option value="top">Top of the head only</option><option value="bottom">Lower face only</option><option value="lens">X-ray lens (follows fingertip)</option>
-              </select></label>
-            <label class="range" id="cutrow"><span id="cutlabel">Cut position</span><input id="cut" type="range" min="0" max="1" step="0.005"></label>
-          </div>
-        </div>
-        <div class="card">
-          <h3 class="card-h">Fit skull to head</h3>
-          <div class="space-y-2.5 text-xs">
-            <label class="range"><span>Overall size <b id="fsv"></b></span><input id="fs" type="range" min="0.7" max="1.4" step="0.005"></label>
-            <label class="range"><span>Width <b id="fwv"></b></span><input id="fw" type="range" min="0.8" max="1.25" step="0.005"></label>
-            <label class="range"><span>Height <b id="fhv"></b></span><input id="fh" type="range" min="0.8" max="1.25" step="0.005"></label>
-            <label class="range"><span>Depth <b id="fdv"></b></span><input id="fd" type="range" min="0.8" max="1.25" step="0.005"></label>
-            <label class="range"><span>Left / right <b id="fxv"></b></span><input id="fx" type="range" min="-3" max="3" step="0.1"></label>
-            <label class="range"><span>Up / down <b id="fyv"></b></span><input id="fy" type="range" min="-4" max="4" step="0.1"></label>
-            <label class="range"><span>Forward / back <b id="fzv"></b></span><input id="fz" type="range" min="-4" max="4" step="0.1"></label>
-          </div>
-          <button class="mt-3 text-xs text-cyan-300 hover:text-cyan-200" id="fitreset" type="button">Reset fit</button>
-        </div>
-      </div>
-
-      <!-- ---------- Telemetry tab ---------- -->
-      <div class="tabpane hidden flex-col gap-3" data-pane="data">
-        <div class="card">
-          <h3 class="card-h">Blender link</h3>
-          <dl class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs" id="blenderStats">
+          <h3 class="card-h">Blender Link</h3>
+          <dl class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
             <dt class="text-slate-500">Rig</dt><dd id="bsRig">–</dd>
             <dt class="text-slate-500">Mode</dt><dd id="bsMode">–</dd>
             <dt class="text-slate-500">Take</dt><dd id="bsTake">–</dd>
             <dt class="text-slate-500">Frame</dt><dd id="bsFrame">–</dd>
             <dt class="text-slate-500">Receive rate</dt><dd id="bsFps">–</dd>
-            <dt class="text-slate-500">Solver</dt><dd id="bsSolve">–</dd>
             <dt class="text-slate-500">Parts</dt><dd id="bsParts">–</dd>
           </dl>
-        </div>
-        <div class="card">
-          <h3 class="card-h">Live mocap data</h3>
-          <pre id="data" class="overflow-x-auto whitespace-pre font-mono text-[11px] leading-relaxed text-slate-300"></pre>
         </div>
       </div>
     </aside>
   </main>
 
-  <!-- ============================== Mobile action bar ============================== -->
+  <!-- ============================== Mobile Action Bar ============================== -->
   <div class="fixed inset-x-0 bottom-0 z-30 border-t border-white/10 bg-ink-950/90 px-3 pb-[max(env(safe-area-inset-bottom),10px)] pt-2.5 backdrop-blur lg:hidden">
     <div class="mx-auto grid max-w-lg grid-cols-4 gap-2">
-      <button class="btn-accent !px-2" data-act="calib" type="button">Calibrate</button>
-      <button class="btn-rec !px-2" data-act="rec" type="button"><span class="dot rec"></span><span class="rec-label">Rec</span></button>
-      <button class="btn-ghost !px-2" data-act="flip" type="button">Flip</button>
-      <button class="btn-ghost !px-2" data-act="full" type="button">Full</button>
+      <button class="btn-accent !px-2 text-xs" data-act="calib" type="button">Calibrate</button>
+      <button class="btn-rec !px-2 text-xs" data-act="rec" type="button"><span class="dot rec"></span><span class="rec-label">Rec</span></button>
+      <button class="btn-ghost !px-2 text-xs" data-act="loadVideo" type="button">Video</button>
+      <button class="btn-ghost !px-2 text-xs" data-act="flip" type="button">Flip</button>
     </div>
   </div>
 

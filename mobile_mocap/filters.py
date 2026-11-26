@@ -30,12 +30,19 @@ class OneEuro:
         self.x = self.dx = self.t = None
 
     def __call__(self, values, t):
-        if self.x is None or len(values) != len(self.x) or t is None or self.t is None or t <= self.t:
+        if self.x is None or len(values) != len(self.x) or t is None or self.t is None:
             self.x = list(values)
             self.dx = [0.0] * len(values)
             self.t = t
             return list(values)
-        dt = max(1e-3, min(0.5, t - self.t))
+        if t == self.t:
+            return list(self.x)
+        if t < self.t:
+            # Timestamp jumped backwards (e.g. video looped or client reconnected):
+            # keep smoothing continuity instead of snapping to raw unfiltered input.
+            dt = 1.0 / 30.0
+        else:
+            dt = max(1e-3, min(0.5, t - self.t))
         self.t = t
         a_d = self._alpha(self.d_cutoff, dt)
         dz = self.deadzone
@@ -74,13 +81,17 @@ class BoneQuatFilter:
     def filter(self, bname, target_q, t, min_cutoff=1.4, beta=0.35, deadzone_rad=0.012):
         prev = self.q_state.get(bname)
         t_prev = self.t_state.get(bname)
-        if prev is None or t_prev is None or t is None or t <= t_prev:
+        if prev is None or t_prev is None or t is None:
             q = target_q.normalized()
             self.q_state[bname] = q
             self.t_state[bname] = t
             return q
-
-        dt = max(1e-3, min(0.25, t - t_prev))
+        if t == t_prev:
+            return prev
+        if t < t_prev:
+            dt = 1.0 / 30.0
+        else:
+            dt = max(1e-3, min(0.25, t - t_prev))
         self.t_state[bname] = t
 
         # Ensure shortest hemisphere

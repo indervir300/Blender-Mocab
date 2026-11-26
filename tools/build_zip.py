@@ -11,6 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.join(ROOT, "mobile_mocap")
 EXCLUDE_DIRS = {"__pycache__", "_certs"}
 EXCLUDE_EXT = {".pyc", ".pyo", ".pem", ".key", ".log"}
+EXCLUDE_FILES = {"anatomy.bin", "anatomy.json"}
 
 
 def main():
@@ -21,13 +22,19 @@ def main():
     assert ".".join(bl) == version, f"bl_info version {bl} != manifest {version}"
     out_dir = os.path.join(ROOT, "dist")
     os.makedirs(out_dir, exist_ok=True)
+    # Remove any old zip files in dist/ so only the freshly built addon zip remains
+    for existing in os.listdir(out_dir):
+        if existing.endswith(".zip"):
+            old_path = os.path.join(out_dir, existing)
+            os.remove(old_path)
+            print(f"Removed old zip: {old_path}")
     out = os.path.join(out_dir, f"mobile_mocap-{version}.zip")
     n = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for base, dirs, files in os.walk(PKG):
             dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_DIRS)
             for f in sorted(files):
-                if os.path.splitext(f)[1] in EXCLUDE_EXT:
+                if f in EXCLUDE_FILES or os.path.splitext(f)[1] in EXCLUDE_EXT:
                     continue
                 full = os.path.join(base, f)
                 arc = os.path.join("mobile_mocap", os.path.relpath(full, PKG)).replace(os.sep, "/")

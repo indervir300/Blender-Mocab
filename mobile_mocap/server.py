@@ -30,8 +30,6 @@ STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
-    "anatomy.json": "application/json",
-    "anatomy.bin": "application/octet-stream",
 }
 _STATIC_CACHE = {}       # name -> (mtime, raw bytes, gzip bytes)
 
@@ -234,7 +232,8 @@ class MocapServer:
             self.error = repr(ex)
         finally:
             if cid is not None:
-                self.bus.clients.pop(cid, None)
+                with self.bus._lock:
+                    self.bus.clients.pop(cid, None)
             with self._lock:
                 self._conns.discard(conn)
             try:
@@ -248,7 +247,8 @@ class MocapServer:
             self._next_id += 1
         ua = hdr.get("user-agent", "")
         dev = "phone" if ("Mobile" in ua or "Android" in ua or "iPhone" in ua) else "browser"
-        self.bus.clients[cid] = "%s %s (%s)" % (addr[0], dev, kind)
+        with self.bus._lock:
+            self.bus.clients[cid] = "%s %s (%s)" % (addr[0], dev, kind)
         return cid
 
     def _read_request(self, conn):
@@ -286,7 +286,11 @@ class MocapServer:
         conn.sendall(head.encode("latin-1") + body)
 
     def _serve_file(self, conn, name, hdr):
-        mtime, raw, gz = _load_static(name)
+        try:
+            mtime, raw, gz = _load_static(name)
+        except OSError:
+            self._send_http(conn, 404, b"not found", "text/plain")
+            return
         ctype = STATIC_FILES[name]
         etag = '"%x-%x"' % (int(mtime), len(raw))
         if hdr.get("if-none-match", "") == etag:
@@ -316,13 +320,27 @@ class MocapServer:
         accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
         conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
-        conn.settimeout(30)
         send_lock = threading.Lock()
-        last_status = 0.0
+        # Immediately push current Blender status so the UI updates even while idle
+        self._ws_send(conn, send_lock, json.dumps(self.bus.status).encode(), 0x1)
+        last_status = time.time()
         fragments = bytearray()
         frag_op = 0
         while self._running:
-            b1, b2 = _recv_exact(conn, 2)
+            conn.settimeout(0.5)
+            try:
+                first = conn.recv(1)
+            except socket.timeout:
+                now = time.time()
+                if now - last_status >= 0.5:
+                    last_status = now
+                    self._ws_send(conn, send_lock, json.dumps(self.bus.status).encode(), 0x1)
+                continue
+            if not first:
+                return
+            conn.settimeout(15.0)
+            b1 = first[0]
+            b2 = _recv_exact(conn, 1)[0]
             fin = b1 & 0x80
             op = b1 & 0x0F
             n = b2 & 0x7F

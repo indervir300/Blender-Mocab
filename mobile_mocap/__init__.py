@@ -8,13 +8,14 @@ into a Blender Rigify (or generic humanoid) character over Wi-Fi.
 bl_info = {
     "name": "X-Ray Rigify Mocap Studio (Mobile Live Tracker)",
     "author": "X-Ray Mocap Studio",
-    "version": (3, 0, 0),
+    "version": (3, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Mocap",
     "description": "Suit-free full-body, 21-point hand and 52-blendshape face motion capture from your phone browser onto a Rigify rig.",
     "category": "Animation",
 }
 
+import importlib
 import os
 import time
 import webbrowser
@@ -22,7 +23,15 @@ import webbrowser
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
 
-from . import certgen, demo_stream, retarget, server
+if "retarget" in locals():
+    from . import filters
+    importlib.reload(filters)
+    importlib.reload(certgen)
+    importlib.reload(demo_stream)
+    importlib.reload(retarget)
+    importlib.reload(server)
+else:
+    from . import certgen, demo_stream, filters, retarget, server
 
 VERSION_STR = "%d.%d.%d" % bl_info["version"]
 MODES = ("FULL", "UPPER", "HANDS", "FACE")
@@ -107,10 +116,29 @@ def _on_smooth_preset(self, context):
 def _on_recording(self, context):
     _REC["t0"] = None
     _REC["last"] = None
+    if self.recording and self.target_rig:
+        rig = self.target_rig
+        ad = getattr(rig, "animation_data", None)
+        if ad is None or ad.action is None or not ad.action.name.startswith("MocapTake_"):
+            _new_take(context.scene, rig)
+
+
+def _detach_foreign_action(rig):
+    """Detach embedded FBX/imported actions (e.g. Mixamo T-pose Layer0) so they don't fight live mocap."""
+    ad = getattr(rig, "animation_data", None)
+    if ad and ad.action and not ad.action.name.startswith("MocapTake_"):
+        ad.action.use_fake_user = True
+        ad.action = None
+        for pb in rig.pose.bones:
+            pb.location = (0.0, 0.0, 0.0)
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pb.rotation_euler = (0.0, 0.0, 0.0)
+            pb.scale = (1.0, 1.0, 1.0)
 
 
 def _on_rig_changed(self, context):
     if self.target_rig:
+        _detach_foreign_action(self.target_rig)
         _SOLVER.rest_cache.pop(self.target_rig.name, None)
     _SOLVER.reset_filters()
     _SOLVER.last_mode = None
@@ -137,7 +165,7 @@ class MOCAP_PG_Settings(bpy.types.PropertyGroup):
             ("HANDS", "Hands & Fingers Only", "Wrists + 30 finger bones; arms follow the hands around the screen"),
             ("FACE", "Face & Head Only", "Head / neck orientation + all 52 ARKit facial expressions"),
         ],
-        default="UPPER", update=_on_mode_updated,
+        default="FULL", update=_on_mode_updated,
     )
     limb_mode: EnumProperty(
         name="Limb Solver",
@@ -149,7 +177,7 @@ class MOCAP_PG_Settings(bpy.types.PropertyGroup):
         default="FK",
     )
     track_body: BoolProperty(name="Body (Spine & Limbs)", default=True)
-    upper_body_only: BoolProperty(name="Lock Hips & Legs", default=True,
+    upper_body_only: BoolProperty(name="Lock Hips & Legs", default=False,
                                   description="Keep pelvis and legs at rest (seated / half-body camera framing)")
     track_hands: BoolProperty(name="Hands & 30 Finger Bones", default=True)
     track_face: BoolProperty(name="Face Rig & 52 ARKit Shapes", default=True)
@@ -234,16 +262,20 @@ def _merge_frames(frames, cfg, rig):
             elif cmd == "set_mirror":
                 cfg.mirror = bool(msg.get("on"))
         elif mtype == "frame":
+            t_msg = msg.get("t", 0)
+            if "last_t" in _MERGED and t_msg < _MERGED["last_t"] - 500:
+                _MERGED.clear()
+            _MERGED["last_t"] = t_msg
             if msg.get("calibrate"):
                 calibrate = True
             for k in ("pose", "face"):
                 if k in msg:
                     _MERGED[k] = msg[k]
-                    _MERGED[k + "_t"] = msg.get("t", 0)
+                    _MERGED[k + "_t"] = t_msg
             if "hands" in msg:
                 _MERGED["hands"] = msg["hands"]
                 _MERGED["hs"] = msg.get("hs") or {}
-                _MERGED["hands_t"] = msg.get("t", 0)
+                _MERGED["hands_t"] = t_msg
             merged = msg
     if merged is None:
         return None
@@ -251,9 +283,9 @@ def _merge_frames(frames, cfg, rig):
     out = {"type": "frame", "t": t}
     # parts older than 0.35 s are stale (that tracker stopped seeing its target)
     for k in ("pose", "face"):
-        if k in _MERGED and t - _MERGED.get(k + "_t", 0) < 350:
+        if k in _MERGED and 0 <= t - _MERGED.get(k + "_t", 0) < 350:
             out[k] = _MERGED[k]
-    if "hands" in _MERGED and t - _MERGED.get("hands_t", 0) < 350:
+    if "hands" in _MERGED and 0 <= t - _MERGED.get("hands_t", 0) < 350:
         out["hands"] = _MERGED["hands"]
         out["hs"] = _MERGED.get("hs", {})
     if calibrate:
@@ -290,10 +322,16 @@ def _timer_tick():
         rig = _find_rig(scene, cfg)
         frame = _merge_frames(frames, cfg, rig)
         if frame and rig and rig.mode in ("OBJECT", "POSE"):
+            if not cfg.recording:
+                _detach_foreign_action(rig)
+            else:
+                ad = getattr(rig, "animation_data", None)
+                if ad is None or ad.action is None or not ad.action.name.startswith("MocapTake_"):
+                    _new_take(scene, rig)
             rec_frame = None
             if cfg.recording:
                 t = frame.get("t", 0) * 0.001
-                if _REC["t0"] is None:
+                if _REC["t0"] is None or t < _REC["t0"]:
                     _REC["t0"] = t
                     _REC["f0"] = scene.frame_current
                     _REC["last"] = None
@@ -760,13 +798,6 @@ class MOCAP_PT_Diagnostics(_MocapPanel, bpy.types.Panel):
             col.label(text="Server: " + _SERVER.error[:60], icon="ERROR")
         if getattr(_BUS, "last_error", ""):
             col.label(text="Solver: " + _BUS.last_error[:60], icon="ERROR")
-        box = layout.box()
-        box.label(text="Low FPS? (laptops with NVIDIA GPUs)", icon="INFO")
-        for line in ("The web page shows which GPU the browser uses.",
-                     "If it says Intel/AMD integrated: Windows Settings >",
-                     "Display > Graphics > your browser > High performance.",
-                     "Also enable browser hardware acceleration."):
-            box.label(text=line)
 
 
 CLASSES = (
@@ -792,6 +823,9 @@ CLASSES = (
 
 
 def register():
+    global _SOLVER, _BUS
+    _BUS = server.FrameBus()
+    _SOLVER = retarget.RigifySolver()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.mocap_studio = PointerProperty(type=MOCAP_PG_Settings)

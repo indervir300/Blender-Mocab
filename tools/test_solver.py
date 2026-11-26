@@ -234,7 +234,43 @@ def run():
     if eye0 is not None:
         d = (rig.matrix_world @ pbs["eye.L"].head) - eye0
         check("eye look-up moves target up", d.z > 0.02 and abs(d.y) < d.z, f"dz={d.z:.3f} dy={d.y:.3f}")
+
+    # head rotation (matrix-based, gimbal-free, roll-independent): yaw +30 deg in MediaPipe turns head nose toward +X
+    S.mirror = False
+    solver.calibrate_next()
+    id_m = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -45, 1]
+    stream({"type": "frame", "face": {"m": id_m, "b": {}}}, 10)
+    yaw_rad = math.radians(30.0)
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+    # Column-major Ry(30 deg) in MediaPipe face space
+    yaw_m = [cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, -45, 1]
+    stream({"type": "frame", "face": {"m": yaw_m, "b": {}}}, 40)
+    # DEF-spine.006 local +Z points forward (-Y at rest)
+    head_fwd = (rig.matrix_world.to_3x3() @ pbs["DEF-spine.006"].matrix.to_3x3()).col[2].normalized()
+    check("head yaw +30 deg turns nose toward +X", head_fwd.x > 0.45 and head_fwd.y < -0.8, f"head_fwd={tuple(round(v, 2) for v in head_fwd)}")
+    S.mirror = True
+    solver.calibrate_next()
+    stream({"type": "frame", "face": {"m": id_m, "b": {}}}, 10)
+    stream({"type": "frame", "face": {"m": yaw_m, "b": {}}}, 40)
+    head_fwd_m = (rig.matrix_world.to_3x3() @ pbs["DEF-spine.006"].matrix.to_3x3()).col[2].normalized()
+    check("mirror head yaw +30 deg turns nose toward -X", head_fwd_m.x < -0.45 and head_fwd_m.y < -0.8, f"head_fwd={tuple(round(v, 2) for v in head_fwd_m)}")
+    S.mirror = False
     S.tracking_mode = "FULL"
+
+    # externally rotated / overhead waving arm must NOT snap straight
+    u_wave = Vector((0.85, 0.1, 0.5)).normalized()
+    f_wave = Vector((0.1, 0.35, 0.93)).normalized()
+    pose_wave = build_pose(u_wave, f_wave, u_r, f_r, t_r, s_r, t_r, s_r)
+    solver.calibrate_next()
+    stream({"type": "frame", "pose": pose_wave}, 50)
+    a_wave = ang(world_y("DEF-forearm.L"), f_wave)
+    check("overhead/externally rotated arm does not snap straight", a_wave < 10.0, f"{a_wave:.1f} deg")
+
+    # backward timestamp jump (video loop) must not crash or produce NaN
+    solver.apply_frame(rig, {"type": "frame", "t": 100, "pose": pose_wave}, S)
+    solver.apply_frame(rig, {"type": "frame", "t": 100, "pose": pose_wave}, S)  # duplicate timestamp
+    q_chk = pbs["upper_arm_fk.L"].rotation_quaternion
+    check("video loop / duplicate timestamp stability", not any(math.isnan(v) for v in q_chk))
 
     # ---------------- 3. mode coverage + demo stream ----------------
     for mode in ("FULL", "UPPER", "HANDS", "FACE"):
@@ -301,6 +337,83 @@ def run():
     except Exception:
         traceback.print_exc()
         check("register/unregister", False)
+
+    # ---------------- 6. Mixamo FBX rig (+90 deg X object rotation, 0.01 scale, Y-up, T-pose) ----------------
+    arm_data = bpy.data.armatures.new("MixamoArm")
+    mix_rig = bpy.data.objects.new("MixamoRig", arm_data)
+    bpy.context.collection.objects.link(mix_rig)
+    bpy.context.view_layer.objects.active = mix_rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+    def add_b(name, head, tail, parent=None):
+        b = eb.new(name)
+        b.head = Vector(head)
+        b.tail = Vector(tail)
+        if parent:
+            b.parent = eb[parent]
+        return b
+    # Y-up centimeter Mixamo T-pose skeleton (+Y up, +Z forward, +X left)
+    add_b("mixamorig:Hips", (0, 95, 0), (0, 108, 0))
+    add_b("mixamorig:Spine", (0, 108, 0), (0, 120, 0), "mixamorig:Hips")
+    add_b("mixamorig:Spine1", (0, 120, 0), (0, 132, 0), "mixamorig:Spine")
+    add_b("mixamorig:Spine2", (0, 132, 0), (0, 145, 0), "mixamorig:Spine1")
+    add_b("mixamorig:Neck", (0, 145, 0), (0, 155, 0), "mixamorig:Spine2")
+    add_b("mixamorig:Head", (0, 155, 0), (0, 175, 0), "mixamorig:Neck")
+    add_b("mixamorig:LeftShoulder", (5, 142, 0), (18, 142, 0), "mixamorig:Spine2")
+    add_b("mixamorig:LeftArm", (18, 142, 0), (46, 142, 0), "mixamorig:LeftShoulder")
+    add_b("mixamorig:LeftForeArm", (46, 142, 0), (72, 142, 0), "mixamorig:LeftArm")
+    add_b("mixamorig:LeftHand", (72, 142, 0), (82, 142, 0), "mixamorig:LeftForeArm")
+    add_b("mixamorig:RightShoulder", (-5, 142, 0), (-18, 142, 0), "mixamorig:Spine2")
+    add_b("mixamorig:RightArm", (-18, 142, 0), (-46, 142, 0), "mixamorig:RightShoulder")
+    add_b("mixamorig:RightForeArm", (-46, 142, 0), (-72, 142, 0), "mixamorig:RightArm")
+    add_b("mixamorig:RightHand", (-72, 142, 0), (-82, 142, 0), "mixamorig:RightForeArm")
+    add_b("mixamorig:LeftUpLeg", (10, 95, 0), (10, 50, 0), "mixamorig:Hips")
+    add_b("mixamorig:LeftLeg", (10, 50, 0), (10, 5, 0), "mixamorig:LeftUpLeg")
+    add_b("mixamorig:LeftFoot", (10, 5, 0), (10, 0, 14), "mixamorig:LeftLeg")
+    add_b("mixamorig:RightUpLeg", (-10, 95, 0), (-10, 50, 0), "mixamorig:Hips")
+    add_b("mixamorig:RightLeg", (-10, 50, 0), (-10, 5, 0), "mixamorig:RightUpLeg")
+    add_b("mixamorig:RightFoot", (-10, 5, 0), (-10, 0, 14), "mixamorig:RightLeg")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    # Standard Mixamo FBX import object transform: +90 deg X rotation, 0.01 scale
+    mix_rig.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+    mix_rig.scale = (0.01, 0.01, 0.01)
+    bpy.context.view_layer.update()
+
+    mix_solver = retarget.RigifySolver()
+    down = Vector((0, 0, -1))
+    stand_pose = build_pose(down, down, down, down, down, down, down, down)
+    S.tracking_mode = "FULL"; S.mirror = False; S.limb_mode = "FK"
+    mix_solver.calibrate_next()
+    for i in range(40):
+        mix_solver.apply_frame(mix_rig, {"type": "frame", "t": int((6000 + i / 30.0) * 1000), "pose": stand_pose}, S)
+        bpy.context.view_layer.update()
+
+    def mix_world_y(n):
+        return (mix_rig.matrix_world.to_3x3().normalized() @ mix_rig.pose.bones[n].matrix.to_3x3().normalized()).col[1].normalized()
+
+    for n, tgt in (("mixamorig:LeftArm", down), ("mixamorig:LeftForeArm", down),
+                   ("mixamorig:RightArm", down), ("mixamorig:RightForeArm", down),
+                   ("mixamorig:LeftUpLeg", down), ("mixamorig:LeftLeg", down),
+                   ("mixamorig:RightUpLeg", down), ("mixamorig:RightLeg", down),
+                   ("mixamorig:Hips", Vector((0, 0, 1)))):
+        a = ang(mix_world_y(n), tgt)
+        check(f"Mixamo FBX standing {n}", a < 5.0, f"{a:.1f} deg")
+
+    # Verify foreign FBX action auto-detach + hot-reload safety
+    import importlib
+    mix_rig.animation_data_create()
+    fbx_act = bpy.data.actions.new("Armature|mixamo.com|Layer0")
+    mix_rig.animation_data.action = fbx_act
+    mobile_mocap.register()
+    bpy.context.scene.mocap_studio.target_rig = mix_rig
+    check("foreign FBX action auto-detached on rig assign", mix_rig.animation_data.action is None)
+    bpy.context.scene.mocap_studio.recording = True
+    check("recording auto-creates MocapTake action",
+          mix_rig.animation_data.action is not None and mix_rig.animation_data.action.name.startswith("MocapTake_"))
+    bpy.context.scene.mocap_studio.recording = False
+    mobile_mocap.unregister()
+    importlib.reload(mobile_mocap)
+    check("hot-reload submodules cleanly", True)
 
 
 try:

@@ -115,6 +115,8 @@ GENERIC_ALIASES = {
     "shin_fk_R": ("mixamorig:RightLeg", "RightLeg", "calf_r", "LowerLeg_R"),
     "foot_fk_L": ("mixamorig:LeftFoot", "LeftFoot", "foot_l", "Foot_L"),
     "foot_fk_R": ("mixamorig:RightFoot", "RightFoot", "foot_r", "Foot_R"),
+    "toe_fk_L": ("mixamorig:LeftToeBase", "LeftToeBase", "toe_l", "Toe_L"),
+    "toe_fk_R": ("mixamorig:RightToeBase", "RightToeBase", "toe_r", "Toe_R"),
 }
 
 FINGERS = ("thumb", "f_index", "f_middle", "f_ring", "f_pinky")
@@ -174,6 +176,9 @@ _ID_Q = Quaternion((1.0, 0.0, 0.0, 0.0))
 _UP = Vector((0.0, 0.0, 1.0))
 _FWD = Vector((0.0, -1.0, 0.0))     # Blender humanoids face -Y
 _BACK = Vector((0.0, 1.0, 0.0))
+# MediaPipe face space (X right, Y up, Z toward camera) -> Blender armature space (X right, Y away, Z up)
+_MP_FACE_TO_BL = Matrix(((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)))
+_MIRROR_X = Matrix(((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
 
 
 # ----------------------------------------------------------------------------- Math Helpers
@@ -295,10 +300,21 @@ class RigifySolver:
         self.touched = set()
         self.touched_loc = set()
         self.cam_corr = Matrix.Identity(3)
+        self._last_chest_rot = Matrix.Identity(3)
+        self._last_hinge = {}
+        self._forearm_twist = {"L": 0.0, "R": 0.0}
         self.stats = {"body": False, "hands": "", "face": False}
         self._shape_meshes = {}
         self.reset_filters()
-        self.calibrate_next()
+        self._calib_body = False
+        self._calib_head = False
+        self._calib_root = False
+        self._calib_full = True
+        self.calib_head_mat = None
+        self.calib_head_frame = None
+        self.calib_root_scr = None
+        self.calib_clav = {}
+        self.calib_hand = {}
 
     # ------------------------------------------------------------------ state
     def reset_filters(self, min_cutoff=1.1, beta=0.22):
@@ -311,11 +327,15 @@ class RigifySolver:
         self.f_face_b = OneEuro(min_cutoff * 1.3, beta * 1.2, deadzone=0.008)
         self.quat_filter.reset()
         self.last_seen.clear()
+        self._last_hinge.clear()
+        self._forearm_twist = {"L": 0.0, "R": 0.0}
 
     def calibrate_next(self, full=True):
-        self._calib_pending = True
+        self._calib_body = True
+        self._calib_head = True
+        self._calib_root = True
         self._calib_full = full
-        self.calib_head_rot = None
+        self.calib_head_mat = None
         self.calib_head_frame = None
         self.calib_root_scr = None
         self.calib_clav = {}
@@ -331,6 +351,11 @@ class RigifySolver:
             if bname in pbs:
                 bones[role] = bname
         if not is_rigify:
+            # Build suffix lookup so numbered prefixes like mixamorig1:Hips also match
+            stripped = {}
+            for pb_name in pbs.keys():
+                if ":" in pb_name:
+                    stripped[pb_name.split(":", 1)[1]] = pb_name
             for role, names in GENERIC_ALIASES.items():
                 if role in bones:
                     continue
@@ -338,8 +363,13 @@ class RigifySolver:
                     if n in pbs:
                         bones[role] = n
                         break
+                    base = n.split(":", 1)[1] if ":" in n else n
+                    if base in stripped:
+                        bones[role] = stripped[base]
+                        break
 
         fingers = {}
+        stripped_all = {pb_name.split(":", 1)[1]: pb_name for pb_name in pbs.keys() if ":" in pb_name}
         for side in ("L", "R"):
             for f in FINGERS:
                 chain = []
@@ -353,6 +383,8 @@ class RigifySolver:
                             if c in pbs:
                                 found = c
                                 break
+                        if found is None:
+                            found = stripped_all.get(f"{lr}Hand{mx}{seg}")
                     chain.append(found)
                 if all(chain):
                     fingers[(side, f)] = chain
@@ -367,7 +399,12 @@ class RigifySolver:
 
         torso_head = head(bones.get("torso")) or Vector((0.0, 0.0, 1.0))
 
-        # Rig rest "body frame": X = character left, Y = character back, Z = up
+        # Rig rest "body frame" in armature-local space: X = character left, Y = character back, Z = up.
+        # Accounts for object-level rotations (e.g. Mixamo FBX imports with +90 deg X rotation and 0.01 scale).
+        obj_rot = arm_obj.matrix_world.to_3x3().normalized()
+        obj_rot_inv = obj_rot.transposed()
+        arm_up = (obj_rot_inv @ _UP).normalized()
+
         l_sh, r_sh = head(bones.get("upper_arm_fk_L")), head(bones.get("upper_arm_fk_R"))
         l_hp, r_hp = head(bones.get("thigh_fk_L")), head(bones.get("thigh_fk_R"))
         lateral = None
@@ -375,12 +412,12 @@ class RigifySolver:
             lateral = l_sh - r_sh
         elif l_hp and r_hp and (l_hp - r_hp).length > 1e-4:
             lateral = l_hp - r_hp
-        body_rest = Matrix.Identity(3)
+        body_rest = obj_rot_inv.copy()
         if lateral is not None:
-            fr = frame_from(_UP, lateral)          # Y=up, X=lateral
+            fr = frame_from(arm_up, lateral)          # Y=arm_up, X=lateral
             if fr is not None:
                 x = fr.col[0].xyz
-                body_rest = Matrix((x, _UP.cross(x).normalized(), _UP.copy())).transposed()
+                body_rest = Matrix((x, arm_up.cross(x).normalized(), arm_up.copy())).transposed()
 
         # Rest palm frames from rig geometry (wrist -> middle MCP, pinky MCP -> index MCP)
         palm_rest = {}
@@ -411,6 +448,7 @@ class RigifySolver:
             "leg_len": max(0.3, leg_len),
             "torso_head": torso_head,
             "body_rest": body_rest,
+            "obj_rot_sig": tuple(round(v, 3) for row in obj_rot for v in row),
             "palm_rest": palm_rest,
             "n_bones": len(arm_obj.data.bones),
             "switch_sig": None,
@@ -420,7 +458,9 @@ class RigifySolver:
 
     def _info(self, arm_obj):
         info = self.rest_cache.get(arm_obj.name)
-        if info is None or info["n_bones"] != len(arm_obj.data.bones):
+        obj_rot = arm_obj.matrix_world.to_3x3().normalized()
+        sig = tuple(round(v, 3) for row in obj_rot for v in row)
+        if info is None or info["n_bones"] != len(arm_obj.data.bones) or info.get("obj_rot_sig") != sig:
             info = self.inspect_rig(arm_obj)
         return info
 
@@ -692,11 +732,20 @@ class RigifySolver:
 
         pose = frame.get("pose")
         hands = frame.get("hands") if do_hands else None
+        hand_sides = set()
+        if hands:
+            for side_key in ("L", "R"):
+                raw = hands.get(side_key)
+                if raw and len(raw) >= 63:
+                    hand_sides.add(("R" if side_key == "L" else "L") if mirror else side_key)
+
         if pose and (do_upper or do_lower):
             self._solve_body(arm_obj, info, bones, pose, t, mirror, influence, settings,
                              do_upper=do_upper, do_lower=do_lower, do_root=do_root, do_face=do_face,
-                             has_hands=bool(hands))
+                             hand_sides=hand_sides)
             self.stats["body"] = True
+        else:
+            self._last_chest_rot = Matrix.Identity(3)
 
         face = frame.get("face")
         if face and do_face:
@@ -710,8 +759,6 @@ class RigifySolver:
             for side in ("L", "R"):
                 for fb in self._finger_bones(info, side):
                     self._hold_or_relax(arm_obj, fb, t, settings)
-
-        self._calib_pending = False
 
     # ------------------------------------------------------------------ calibration helpers
     def _update_cam_corr(self, chest_x, spine_up, full):
@@ -727,7 +774,7 @@ class RigifySolver:
 
     # ------------------------------------------------------------------ arm / leg hinge solver
     def _solve_hinge_chain(self, arm_obj, info, upper, lower, u_dir, l_dir, t, influence, bend_dir,
-                           deadzone=0.014):
+                           deadzone=0.014, is_leg=False):
         """Pose a 2-bone hinge chain (upper arm/forearm or thigh/shin) from two live directions."""
         rr = info["rest3"]
         if upper not in rr or lower not in rr:
@@ -754,28 +801,44 @@ class RigifySolver:
 
         if w > 0.0:
             live_h.normalize()
-            # anatomical bend side: if the joint appears hyper-extended, treat it as straight
-            if live_h.dot(h_swing) < -0.15:
+            # Knees have limited femoral twist and cannot bend forward; arms can externally rotate > 90 deg
+            if is_leg and live_h.dot(h_swing) < -0.35:
                 l = u.copy()
                 w = 0.0
         if w > 0.0:
-            # clamp humeral / femoral twist to +-105 deg relative to pure swing
+            # Clamp axial twist relative to pure swing (wider for shoulder ball-and-socket than hip)
+            max_tw = 1.35 if is_leg else 2.25
             ang = math.atan2(u.dot(h_swing.cross(live_h)), max(-1.0, min(1.0, h_swing.dot(live_h))))
-            ang = max(-1.83, min(1.83, ang))
+            ang = max(-max_tw, min(max_tw, ang))
             h_use = Quaternion(u, ang) @ h_swing
             full_m = align_rot(ru, h0, u, h_use)
             q = swing_m.to_quaternion().slerp(full_m.to_quaternion(), w)
             up_m = q.to_matrix()
         else:
-            up_m = swing_m
+            # When straight, smoothly carry the previous hinge axis if available to avoid twist pop
+            prev_h = self._last_hinge.get(upper)
+            if prev_h is not None:
+                proj = prev_h - u * prev_h.dot(u)
+                if proj.length_squared > 1e-4:
+                    proj.normalize()
+                    ang = math.atan2(u.dot(h_swing.cross(proj)), max(-1.0, min(1.0, h_swing.dot(proj))))
+                    max_tw = 1.35 if is_leg else 2.25
+                    ang = max(-max_tw, min(max_tw, ang))
+                    h_carry = Quaternion(u, ang * 0.5) @ h_swing
+                    up_m = align_rot(ru, h0, u, h_carry)
+                else:
+                    up_m = swing_m
+            else:
+                up_m = swing_m
 
         up_target = up_m @ rr[upper]
         self._set_world(arm_obj, info, upper, up_target, t, influence, "body", deadzone)
         posed_up = self.posed_world.get(upper, up_target)
         h_post = (posed_up @ rr[upper].transposed()) @ h0
+        self._last_hinge[upper] = h_post.copy()
 
         # lower bone: shares the hinge axis -> no twist artifacts at the elbow/knee
-        if (u.cross(l)).dot(h_post) < 0.0 and bend > 0.08:
+        if (u.cross(l)).dot(h_post) < -0.05 and bend > 0.12:
             l = u.copy()
         lo_m = align_rot(rl, h0, l, h_post)
         self._set_world(arm_obj, info, lower, lo_m @ rr[lower], t, influence, "body", deadzone)
@@ -783,7 +846,8 @@ class RigifySolver:
 
     # ------------------------------------------------------------------ 1. Body
     def _solve_body(self, arm_obj, info, bones, pose, t, mirror, influence, settings,
-                    do_upper=True, do_lower=True, do_root=False, do_face=True, has_hands=False):
+                    do_upper=True, do_lower=True, do_root=False, do_face=True, hand_sides=None):
+        hand_sides = hand_sides or set()
         raw_w = pose.get("w")
         raw_s = pose.get("s")
         vis = pose.get("v") or [1.0] * 33
@@ -812,16 +876,23 @@ class RigifySolver:
         sh_vis = V[11] > 0.5 and V[12] > 0.5
 
         # ---- calibration (camera yaw/pitch) ----
-        if sh_vis and self._calib_pending:
+        if sh_vis and self._calib_body:
             sh_vec = W[11] - W[12]
-            hm = 0.5 * (W[23] + W[24])
-            up_raw = (0.5 * (W[11] + W[12]) - hm) if (V[23] > 0.3 and V[24] > 0.3) else _UP.copy()
-            up_raw = clamp_direction_to_cone(up_raw, _UP, 0.9)
-            self._update_cam_corr(sh_vec.normalized(), up_raw.normalized(), self._calib_full)
-            self.calib_clav = {}
+            if sh_vec.length_squared > 1e-6:
+                hm = 0.5 * (W[23] + W[24])
+                up_raw = (0.5 * (W[11] + W[12]) - hm) if (V[23] > 0.3 and V[24] > 0.3) else _UP.copy()
+                up_raw = clamp_direction_to_cone(up_raw, _UP, 0.9)
+                self._update_cam_corr(sh_vec.normalized(), up_raw.normalized(), self._calib_full)
+                self.calib_clav = {}
+                self._calib_body = False
 
+        # Map calibrated Blender-world landmarks into the rig's armature-local space
+        # (handles Mixamo FBX +90 deg X object rotation, Y-up rigs, and rotated armatures).
         C = self.cam_corr
-        W = [C @ p for p in W]
+        W = [body_rest @ (C @ p) for p in W]
+        arm_left = body_rest.col[0].xyz
+        arm_up = body_rest.col[2].xyz
+        arm_down = -arm_up
 
         sh_l, sh_r = W[11], W[12]
         hip_l, hip_r = W[23], W[24]
@@ -836,11 +907,11 @@ class RigifySolver:
             sh_vec = sh_l - sh_r
             if hips_vis and do_lower:
                 hip_vec = hip_l - hip_r
-                spine_up = clamp_direction_to_cone(sh_mid - hip_mid, _UP, 0.75)
+                spine_up = clamp_direction_to_cone(sh_mid - hip_mid, arm_up, 0.75)
             else:
-                hip_vec = Vector((1.0, 0.0, 0.0))
-                lean_src = (sh_mid - hip_mid) if (V[23] > 0.25 and V[24] > 0.25) else _UP.copy()
-                spine_up = clamp_direction_to_cone(lean_src, _UP, 0.40)
+                hip_vec = arm_left.copy()
+                lean_src = (sh_mid - hip_mid) if (V[23] > 0.25 and V[24] > 0.25) else arm_up.copy()
+                spine_up = clamp_direction_to_cone(lean_src, arm_up, 0.40)
 
             pf = frame_from(spine_up, hip_vec)
             cf = frame_from(spine_up, sh_vec)
@@ -873,6 +944,7 @@ class RigifySolver:
                     if ch and ch in rr:
                         self._set_world(arm_obj, info, ch, D_p @ D_rel_q.to_matrix() @ rr[ch], t, influence, "body", 0.01)
                 D_c = D_p @ D_rel_q.to_matrix()
+        self._last_chest_rot = D_c
 
         # ---- root translation ----
         if do_root and fs and torso_b:
@@ -884,8 +956,9 @@ class RigifySolver:
                 a_l, a_r = idx_map[27], idx_map[28]
                 ay = 0.5 * (fs[a_l * 3 + 1] + fs[a_r * 3 + 1])
                 size = max(0.05, abs(ay - sy))
-                if self.calib_root_scr is None or self._calib_pending:
+                if self.calib_root_scr is None or self._calib_root:
                     self.calib_root_scr = (sx, sy, size)
+                    self._calib_root = False
                 cx0, cy0, size0 = self.calib_root_scr
                 dx = sx - cx0
                 dy = sy - cy0
@@ -894,13 +967,15 @@ class RigifySolver:
                 dy = 0.0 if abs(dy) < 0.01 else dy
                 ds = 0.0 if abs(ds) < 0.03 else ds
                 scale = info["leg_len"] * 2.2 * settings.root_scale
-                tgt = info["torso_head"] + Vector((
+                max_depth = info["leg_len"] * 1.6
+                world_off = Vector((
                     dx * (-1.0 if mirror else 1.0) * scale,
-                    max(-1.5, min(1.5, ds * info["leg_len"] * 1.8 * settings.root_scale)),
+                    max(-max_depth, min(max_depth, ds * info["leg_len"] * 1.8 * settings.root_scale)),
                     -dy * scale,
                 ))
                 if settings.floor_clamp:
-                    tgt.z = max(info["torso_head"].z - info["leg_len"] * 0.6, min(info["torso_head"].z + info["leg_len"] * 0.8, tgt.z))
+                    world_off.z = max(-info["leg_len"] * 0.6, min(info["leg_len"] * 0.8, world_off.z))
+                tgt = info["torso_head"] + body_rest @ world_off
                 self._set_location_world(arm_obj, info, torso_b, tgt, influence)
 
         # ---- head fallback from pose (no face tracker / face lost) ----
@@ -908,8 +983,13 @@ class RigifySolver:
             ear_mid = 0.5 * (W[7] + W[8])
             hf = frame_from(W[0] - ear_mid, W[7] - W[8])          # Y=forward, X=lateral
             if hf is not None:
-                if self.calib_head_frame is None or self._calib_pending:
+                if self._calib_head:
                     self.calib_head_frame = hf.copy()
+                    self._calib_head = False
+                elif self.calib_head_frame is None:
+                    # Anatomical neutral ear->nose frame (nose sits ~10 deg below ear line when looking level)
+                    arm_fwd = body_rest @ _FWD
+                    self.calib_head_frame = frame_from((arm_fwd - arm_up * 0.18).normalized(), arm_left) or hf.copy()
                 D_h = hf @ self.calib_head_frame.transposed()
                 D_h = _ID_Q.slerp(D_h.to_quaternion(), 0.9)
                 D_h = limit_quat_angle(D_h, 1.2)
@@ -951,13 +1031,14 @@ class RigifySolver:
                     self._solve_hinge_chain(arm_obj, info, u_name, f_name, u_dir, f_dir, t, influence,
                                             body_rest @ _FWD, deadzone=0.014)
 
-                # wrist from pose (only if the 21-pt hand tracker isn't driving it)
-                if not has_hands and h_name in rr and V[i_wr] > 0.55 and V[i_in] > 0.55 and V[i_pk] > 0.55:
+                # wrist from pose (only if the 21-pt hand tracker isn't driving this side)
+                pose_hand_tgt = None
+                if side not in hand_sides and h_name in rr and V[i_wr] > 0.55 and V[i_in] > 0.55 and V[i_pk] > 0.55:
                     pr = info["palm_rest"].get(side)
                     live = frame_from(0.5 * (W[i_in] + W[i_pk]) - W[i_wr], W[i_in] - W[i_pk])
                     if pr is not None and live is not None:
-                        tgt = live @ pr.transposed() @ rr[h_name]
-                        self._set_hand_world(arm_obj, info, side, h_name, f_name, tgt, t, influence, settings)
+                        pose_hand_tgt = live @ pr.transposed() @ rr[h_name]
+                        self._set_hand_world(arm_obj, info, side, h_name, f_name, pose_hand_tgt, t, influence, settings)
 
                 if settings.limb_mode == "IK" and V[i_wr] >= 0.5 and u_name in rr and f_name in rr:
                     ik_h = bones.get(f"hand_ik_{side}")
@@ -969,6 +1050,8 @@ class RigifySolver:
                         el = sh_pos + u_dir.normalized() * ul
                         wr = el + f_dir.normalized() * fl
                         self._set_location_world(arm_obj, info, ik_h, wr, influence)
+                        if pose_hand_tgt is not None and ik_h in rr:
+                            self._set_world(arm_obj, info, ik_h, pose_hand_tgt, t, influence, "hands", 0.015)
                         if pole:
                             pd = el - 0.5 * (sh_pos + wr)
                             if pd.length_squared < 1e-5:
@@ -985,24 +1068,43 @@ class RigifySolver:
                     for n in (th, sh, ft):
                         self._hold_or_relax(arm_obj, n, t, settings)
                     continue
-                down = Vector((0.0, 0.0, -1.0))
-                t_dir = clamp_direction_to_cone(W[i_kn] - W[i_hip], down, 1.45)
-                s_dir = clamp_direction_to_cone((W[i_an] - W[i_kn]) if V[i_an] >= 0.5 else t_dir, down, 1.6)
+                sgn = 1.0 if side == "L" else -1.0
+                t_raw = W[i_kn] - W[i_hip]
+                # Attenuate monocular inward adduction (prevents knock-knees / leg crossing while walking;
+                # outward abduction / side kicks remain 100% untouched).
+                inw_t = -sgn * t_raw.dot(arm_left)
+                if inw_t > 0.0:
+                    t_raw = t_raw + arm_left * (sgn * inw_t * 0.80)
+                t_dir = clamp_direction_to_cone(t_raw, arm_down, 1.45)
+
+                if V[i_an] >= 0.5:
+                    s_raw = W[i_an] - W[i_kn]
+                    inw_s = -sgn * s_raw.dot(arm_left)
+                    if inw_s > 0.0:
+                        s_raw = s_raw + arm_left * (sgn * inw_s * 0.72)
+                    s_dir = clamp_direction_to_cone(s_raw, arm_down, 1.6)
+                else:
+                    s_dir = t_dir
+
                 hinges = None
                 if settings.limb_mode == "FK" and th and sh:
                     hinges = self._solve_hinge_chain(arm_obj, info, th, sh, t_dir, s_dir, t, influence,
-                                                     body_rest @ _BACK, deadzone=0.016)
+                                                     body_rest @ _BACK, deadzone=0.016, is_leg=True)
                 if ft in rr and settings.limb_mode == "FK":
                     if V[i_an] >= 0.55 and V[i_to] >= 0.55:
-                        src = W[i_hl] if V[i_hl] > 0.5 else W[i_an]
-                        foot_dir = W[i_to] - src
+                        # Use ankle -> toe (matches the rest Foot bone which runs ankle -> ball-of-foot,
+                        # avoiding the +35 deg upward toe-cocking caused by horizontal heel -> toe).
+                        foot_dir = W[i_to] - W[i_an]
                         if hinges is not None:
                             h0, h_post = hinges          # ankle hinge ~ parallel to the knee hinge
                         else:
-                            h0 = h_post = body_rest.col[0].xyz
+                            h0 = h_post = arm_left
+                        # Damp noisy monocular lateral foot splay so feet track cleanly forward
+                        lat_f = foot_dir.dot(h_post)
+                        foot_dir = foot_dir - h_post * (lat_f * 0.70)
                         fm = align_rot(rr[ft].col[1].xyz, h0, foot_dir, h_post)
                         self._set_world(arm_obj, info, ft, fm @ rr[ft], t, influence, "body", 0.02,
-                                        limit=lambda q: limit_quat_angle(q, 0.85))
+                                        limit=lambda q: limit_quat_angle(q, 0.65))
                     else:
                         self._hold_or_relax(arm_obj, ft, t, settings)
 
@@ -1016,7 +1118,10 @@ class RigifySolver:
                         kn = hp + t_dir * tl
                         an = kn + s_dir * sl
                         if settings.floor_clamp:
-                            an.z = max(an.z, arm_obj.data.bones[ik_f].head_local.z)
+                            rest_z = arm_obj.data.bones[ik_f].head_local
+                            dz = (an - rest_z).dot(arm_up)
+                            if dz < 0.0:
+                                an = an - arm_up * dz
                         self._set_location_world(arm_obj, info, ik_f, an, influence)
                         if pole:
                             self._set_location_world(arm_obj, info, pole, kn + (body_rest @ _FWD) * 0.55, influence)
@@ -1040,20 +1145,24 @@ class RigifySolver:
 
         share = settings.forearm_twist
         f_twisted = False
-        if share > 0.0 and f_name and f_name in self.posed_world and abs(tw_ang) > 0.02:
-            # rotate the forearm around its own axis by part of the wrist twist (pronation/supination)
-            fw = self.posed_world[f_name]
-            axis = fw.col[1].xyz.normalized()
-            fq = Quaternion(axis, tw_ang * share)
-            new_fw = fq.to_matrix() @ fw
-            fpb = pbs[f_name]
-            fpf = self._parent_frame(arm_obj, info, fpb)
-            q_f = (fpf.transposed() @ new_fw).to_quaternion().normalized()
-            self.quat_filter.q_state[f_name] = q_f
-            self._apply_quat(fpb, q_f)
-            self.posed_world[f_name] = fpf @ q_f.to_matrix()
-            self._world_memo.clear()
-            f_twisted = True
+        if share > 0.0 and f_name and f_name in self.posed_world:
+            # Clamp & smoothly filter forearm pronation/supination so it never snaps or oscillates
+            tw_clamped = max(-1.55, min(1.55, tw_ang))
+            prev_tw = self._forearm_twist.get(side, 0.0)
+            tw_smooth = prev_tw + 0.35 * (tw_clamped - prev_tw)
+            self._forearm_twist[side] = tw_smooth
+            if abs(tw_smooth) > 0.015:
+                fw = self.posed_world[f_name]
+                axis = fw.col[1].xyz.normalized()
+                fq = Quaternion(axis, tw_smooth * share)
+                new_fw = fq.to_matrix() @ fw
+                fpb = pbs[f_name]
+                fpf = self._parent_frame(arm_obj, info, fpb)
+                q_f = (fpf.transposed() @ new_fw).to_quaternion().normalized()
+                self._apply_quat(fpb, q_f)
+                self.posed_world[f_name] = fpf @ q_f.to_matrix()
+                self._world_memo.clear()
+                f_twisted = True
         if f_twisted:
             pf = self._parent_frame(arm_obj, info, pb)
             q_local = (pf.transposed() @ target3).to_quaternion().normalized()
@@ -1083,6 +1192,8 @@ class RigifySolver:
         rr = info["rest3"]
 
         if mat and len(mat) == 16:
+            if self._calib_head:
+                self.f_face_m.reset()
             fm = self.f_face_m(mat, t)
             m4 = Matrix((
                 (fm[0], fm[4], fm[8], fm[12]),
@@ -1093,31 +1204,32 @@ class RigifySolver:
             if abs(fm[12]) + abs(fm[13]) + abs(fm[14]) < 1e-6 and abs(fm[3]) + abs(fm[7]) + abs(fm[11]) > 1e-3:
                 m4.transpose()
             r3 = m4.to_3x3().normalized()
-            eul = r3.to_euler("YXZ")
-            pitch = -eul.x
-            yaw = -eul.y if mirror else eul.y
-            roll = eul.z if mirror else -eul.z
+            # Convert MediaPipe face rotation (X right, Y up, Z toward camera) into Blender armature space
+            # (X right, Y away, Z up) — completely gimbal-free and bone-roll independent.
+            R_b = _MP_FACE_TO_BL @ r3 @ _MP_FACE_TO_BL.transposed()
+            if mirror:
+                R_b = _MIRROR_X @ R_b @ _MIRROR_X
 
-            if self.calib_head_rot is None or self._calib_pending:
-                self.calib_head_rot = (pitch, yaw, roll)
-            p0, y0, r0 = self.calib_head_rot
-            dp = max(-0.85, min(0.85, pitch - p0))
-            dy = max(-1.15, min(1.15, yaw - y0))
-            dr = max(-0.70, min(0.70, roll - r0))
+            if self._calib_head:
+                self.calib_head_mat = R_b.copy()
+                self._calib_head = False
+            elif self.calib_head_mat is None:
+                self.calib_head_mat = Matrix.Identity(3)
+            D_h_q = (R_b @ self.calib_head_mat.transposed()).to_quaternion().normalized()
+            D_h_q = limit_quat_angle(D_h_q, 1.25)
+            body_rest = info["body_rest"]
+            D_h = body_rest @ D_h_q.to_matrix() @ body_rest.transposed()
 
             head_name = bones.get("head")
             neck_name = bones.get("neck")
             ns = settings.neck_share
+            D_c = self._last_chest_rot
             if neck_name and neck_name in rr:
-                nq = (Quaternion(Vector((1, 0, 0)), dp * ns)
-                      @ Quaternion(Vector((0, 1, 0)), dy * ns)
-                      @ Quaternion(Vector((0, 0, 1)), dr * ns))
-                self._set_world(arm_obj, info, neck_name, rr[neck_name] @ nq.to_matrix(), t, influence, "face", 0.01)
+                rel_nh = (D_c.transposed() @ D_h).to_quaternion().normalized()
+                D_n = D_c @ _ID_Q.slerp(rel_nh, ns).to_matrix()
+                self._set_world(arm_obj, info, neck_name, D_n @ rr[neck_name], t, influence, "face", 0.01)
             if head_name and head_name in rr:
-                hq = (Quaternion(Vector((1, 0, 0)), dp * 0.95)
-                      @ Quaternion(Vector((0, 1, 0)), dy * 0.95)
-                      @ Quaternion(Vector((0, 0, 1)), dr * 0.95))
-                self._set_world(arm_obj, info, head_name, rr[head_name] @ hq.to_matrix(), t, influence, "face", 0.008)
+                self._set_world(arm_obj, info, head_name, D_h @ rr[head_name], t, influence, "face", 0.008)
 
         if not bs:
             return
@@ -1314,7 +1426,8 @@ class RigifySolver:
             sides_seen.append(side)
             flt = self.f_hand_l if side == "L" else self.f_hand_r
             fh = flt(raw, t)
-            P = [C @ mp_to_blender_vec(fh[i * 3: i * 3 + 3], mirror) for i in range(21)]
+            body_rest = info["body_rest"]
+            P = [body_rest @ (C @ mp_to_blender_vec(fh[i * 3: i * 3 + 3], mirror)) for i in range(21)]
 
             live = frame_from(P[9] - P[0], P[5] - P[17])
             rest = info["palm_rest"].get(side)
@@ -1405,6 +1518,7 @@ class RigifySolver:
         bl = arm_obj.data.bones
         body_rest = info["body_rest"]
         lat_axis = body_rest.col[0].xyz
+        arm_up = body_rest.col[2].xyz
         fwd = body_rest @ _FWD
         sgn = 1.0 if side == "L" else -1.0
         S = pbs[u_name].head.copy()
@@ -1416,13 +1530,13 @@ class RigifySolver:
             sp = self.f_hand_sp[side_key]([float(scr[0]), float(scr[1])], t)
             lat = (0.5 - sp[0]) if mirror else (sp[0] - 0.5)
             vert = 0.5 - sp[1]
-            tgt = center + lat_axis * (lat * 2.4 * reach) + fwd * (0.55 * reach) + _UP * (vert * 1.8 * reach)
+            tgt = center + lat_axis * (lat * 2.4 * reach) + fwd * (0.55 * reach) + arm_up * (vert * 1.8 * reach)
         else:
-            tgt = center + lat_axis * (sgn * 0.12 * reach) + fwd * (0.55 * reach) - _UP * (0.05 * reach)
+            tgt = center + lat_axis * (sgn * 0.12 * reach) + fwd * (0.55 * reach) - arm_up * (0.05 * reach)
         d = tgt - S
         if d.length > reach * 0.97:
             tgt = S + d.normalized() * reach * 0.97
-        pole = lat_axis * (sgn * 0.5) - _UP * 1.0 + (body_rest @ _BACK) * 0.4
+        pole = lat_axis * (sgn * 0.5) - arm_up * 1.0 + (body_rest @ _BACK) * 0.4
         u_dir, f_dir = two_bone_ik(S, tgt, la, lb, pole)
         self._solve_hinge_chain(arm_obj, info, u_name, f_name, u_dir, f_dir, t, influence, fwd, deadzone=0.01)
 
