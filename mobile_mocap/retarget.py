@@ -132,11 +132,11 @@ MIXAMO_FINGER = {"thumb": "Thumb", "f_index": "Index", "f_middle": "Middle", "f_
 
 # Anatomical joint limits (radians): (flex_min, flex_max, spread_limit)
 FINGER_LIMITS = {
-    "thumb": ((-0.55, 1.10, 0.85), (-0.25, 1.20, 0.30), (-0.35, 1.40, 0.15)),
-    "f_index": ((-0.35, 1.65, 0.38), (-0.05, 1.90, 0.0), (-0.10, 1.45, 0.0)),
-    "f_middle": ((-0.35, 1.65, 0.30), (-0.05, 1.90, 0.0), (-0.10, 1.45, 0.0)),
-    "f_ring": ((-0.35, 1.65, 0.30), (-0.05, 1.90, 0.0), (-0.10, 1.45, 0.0)),
-    "f_pinky": ((-0.35, 1.65, 0.42), (-0.05, 1.90, 0.0), (-0.10, 1.45, 0.0)),
+    "thumb": ((-0.90, 1.40, 1.20), (-0.60, 1.40, 0.60), (-0.70, 1.60, 0.50)),
+    "f_index": ((-0.70, 1.75, 0.85), (-0.35, 2.00, 0.40), (-0.50, 1.70, 0.40)),
+    "f_middle": ((-0.70, 1.75, 0.75), (-0.35, 2.00, 0.40), (-0.50, 1.70, 0.40)),
+    "f_ring": ((-0.70, 1.75, 0.75), (-0.35, 2.00, 0.40), (-0.50, 1.70, 0.40)),
+    "f_pinky": ((-0.70, 1.75, 0.85), (-0.35, 2.00, 0.40), (-0.50, 1.70, 0.40)),
 }
 
 FACE_BONE_NAMES = (
@@ -305,6 +305,13 @@ class RigifySolver:
         self._forearm_twist = {"L": 0.0, "R": 0.0}
         self.stats = {"body": False, "hands": "", "face": False}
         self._shape_meshes = {}
+        self._reset_level()
+        self._prop = {"hip": 1.0, "sh": 1.0}
+        self._body_W = None
+        self._body_V = None
+        self._body_t = None
+        self._qf_params = {"body": (None, 0.0), "hands": (None, 0.0), "face": (None, 0.0)}
+        self._dz_scale = {"body": 0.3, "hands": 0.3, "face": 0.3}
         self.reset_filters()
         self._calib_body = False
         self._calib_head = False
@@ -329,6 +336,35 @@ class RigifySolver:
         self.last_seen.clear()
         self._last_hinge.clear()
         self._forearm_twist = {"L": 0.0, "R": 0.0}
+
+    def _reset_level(self):
+        self._level_axis = _UP.copy()
+        self._level_n = 0
+        self._level_t = None
+        self.level = Matrix.Identity(3)
+
+    def _update_level(self, W, V, t):
+        """Auto-level: MediaPipe world landmarks are camera-aligned, so a tilted camera tilts the whole
+        character.  Gravity is estimated as the long-term upright body axis (feet -> shoulders) and the
+        camera pitch / roll is removed.  Bending poses are ignored so they never bias the estimate."""
+        axis, weight = None, 1.0
+        if min(V[11], V[12], V[27], V[28]) > 0.6:
+            axis = 0.5 * (W[11] + W[12]) - 0.5 * (W[27] + W[28])
+        elif min(V[11], V[12], V[23], V[24]) > 0.6:
+            axis, weight = 0.5 * (W[11] + W[12]) - 0.5 * (W[23] + W[24]), 0.35
+        if axis is None or axis.length_squared < 1e-8:
+            return
+        a = axis.normalized()
+        if a.angle(_UP) > 0.7:                          # camera tilted > 40 deg or subject lying down
+            return
+        if self._level_n > 15 and a.angle(self._level_axis) > 0.45:
+            return                                       # bending over: not an upright sample
+        dt = 1.0 / 30.0 if (self._level_t is None or t <= self._level_t) else min(0.5, t - self._level_t)
+        self._level_t = t
+        self._level_n += 1
+        k = max(1.0 / self._level_n, weight * dt / 2.5)  # converges in ~1 s, then a ~2.5 s time constant
+        self._level_axis = (self._level_axis * (1.0 - k) + a * k).normalized()
+        self.level = self._level_axis.rotation_difference(_UP).to_matrix()
 
     def calibrate_next(self, full=True):
         self._calib_body = True
@@ -439,6 +475,13 @@ class RigifySolver:
         th, sh = arm_obj.data.bones.get(bones.get("thigh_fk_L", "")), arm_obj.data.bones.get(bones.get("shin_fk_L", ""))
         if th and sh:
             leg_len = (th.head_local - sh.tail_local).length
+        limb_leg = (th.length + sh.length) if (th and sh) else None
+        ua = arm_obj.data.bones.get(bones.get("upper_arm_fk_L", ""))
+        fa = arm_obj.data.bones.get(bones.get("forearm_fk_L", ""))
+        limb_arm = (ua.length + fa.length) if (ua and fa) else None
+        # rig joint spacing relative to limb length (unit-free), used to correct landmark joint spacing
+        hip_ratio = (l_hp - r_hp).length / limb_leg if (l_hp and r_hp and limb_leg) else None
+        sh_ratio = (l_sh - r_sh).length / limb_arm if (l_sh and r_sh and limb_arm) else None
 
         info = {
             "is_rigify": is_rigify,
@@ -446,6 +489,8 @@ class RigifySolver:
             "fingers": fingers,
             "rest3": rest3,
             "leg_len": max(0.3, leg_len),
+            "hip_ratio": hip_ratio,
+            "sh_ratio": sh_ratio,
             "torso_head": torso_head,
             "body_rest": body_rest,
             "obj_rot_sig": tuple(round(v, 3) for row in obj_rot for v in row),
@@ -626,7 +671,8 @@ class RigifySolver:
         if influence < 0.999:
             q = _ID_Q.slerp(q, max(0.0, influence))
         mc, beta = self._qf_params[part]
-        q = self.quat_filter.filter(bname, q, t, min_cutoff=mc, beta=beta, deadzone_rad=deadzone)
+        q = self.quat_filter.filter(bname, q, t, min_cutoff=mc, beta=beta,
+                                    deadzone_rad=deadzone * self._dz_scale.get(part, 1.0))
         self._apply_quat(pb, q)
         self.posed_world[bname] = pf @ q.to_matrix()
         self._world_memo.clear()
@@ -640,7 +686,8 @@ class RigifySolver:
         if not bname or bname not in pbs:
             return
         mc, beta = self._qf_params[part]
-        q = self.quat_filter.filter(bname, q, t, min_cutoff=mc, beta=beta, deadzone_rad=deadzone)
+        q = self.quat_filter.filter(bname, q, t, min_cutoff=mc, beta=beta,
+                                    deadzone_rad=deadzone * self._dz_scale.get(part, 1.0))
         self._apply_quat(pbs[bname], q)
         self.last_seen[bname] = t
         self.touched.add(bname)
@@ -694,8 +741,16 @@ class RigifySolver:
     # ------------------------------------------------------------------ entry point
     @staticmethod
     def _smooth_params(s):
-        s = max(0.01, min(0.99, s))
-        return 0.35 + (1.0 - s) * 3.0, 0.04 + (1.0 - s) * 0.5
+        """Map a 0..1 smoothing amount to One-Euro (min_cutoff Hz, beta, deadzone scale).
+
+        0 = raw (filter bypassed).  Small values only damp sub-degree sensor noise while
+        the high beta keeps fast motion lag-free; large values trade latency for smoothness.
+        """
+        s = max(0.0, min(0.99, s))
+        if s < 0.01:
+            return None, 0.0, 0.0
+        k = (1.0 - s) ** 2
+        return 0.4 + 12.0 * k, 0.05 + 1.5 * k, min(1.0, s * 2.0)
 
     def apply_frame(self, arm_obj, frame, settings):
         info = self._info(arm_obj)
@@ -705,17 +760,19 @@ class RigifySolver:
         self.touched_loc = set()
         self._last_shape_values = {}
 
-        mb, bb = self._smooth_params(settings.smooth_body)
-        mh, bh = self._smooth_params(settings.smooth_hands)
-        mf, bf = self._smooth_params(settings.smooth_face)
-        for flt in (self.f_pose_w, self.f_pose_s):
-            flt.min_cutoff, flt.beta = mb, bb
+        mb, bb, db = self._smooth_params(settings.smooth_body)
+        mh, bh, dh = self._smooth_params(settings.smooth_hands)
+        mf, bf, df = self._smooth_params(settings.smooth_face)
+        for flt, base_dz in ((self.f_pose_w, 0.004), (self.f_pose_s, 0.003)):
+            flt.min_cutoff, flt.beta, flt.deadzone = mb, bb, base_dz * db
         for flt in (self.f_hand_l, self.f_hand_r):
-            flt.min_cutoff, flt.beta = mh, bh
-        for flt in (self.f_face_m, self.f_face_b):
-            flt.min_cutoff, flt.beta = mf, bf
-        # quaternion stage is a light second pass (mostly for the stationary deadzone)
-        self._qf_params = {"body": (mb * 2.2, bb * 1.5), "hands": (mh * 2.2, bh * 1.5), "face": (mf * 2.0, bf * 1.5)}
+            flt.min_cutoff, flt.beta, flt.deadzone = mh, bh, 0.0015 * dh
+        for flt, base_dz in ((self.f_face_m, 0.002), (self.f_face_b, 0.008)):
+            flt.min_cutoff, flt.beta, flt.deadzone = mf, bf, base_dz * df
+        # Landmarks are filtered once (above).  The per-bone quaternion stage only applies the
+        # stationary deadzone, scaled by the smoothing amount, so it never adds lag on motion.
+        self._qf_params = {"body": (None, 0.0), "hands": (None, 0.0), "face": (None, 0.0)}
+        self._dz_scale = {"body": db, "hands": dh, "face": df}
 
         if frame.get("calibrate"):
             self.calibrate_next()
@@ -875,6 +932,10 @@ class RigifySolver:
         hips_vis = V[23] > 0.5 and V[24] > 0.5
         sh_vis = V[11] > 0.5 and V[12] > 0.5
 
+        if getattr(settings, "auto_level", True):
+            self._update_level(W, V, t)
+            W = [self.level @ p for p in W]
+
         # ---- calibration (camera yaw/pitch) ----
         if sh_vis and self._calib_body:
             sh_vec = W[11] - W[12]
@@ -893,6 +954,29 @@ class RigifySolver:
         arm_left = body_rest.col[0].xyz
         arm_up = body_rest.col[2].xyz
         arm_down = -arm_up
+        self._body_W, self._body_V, self._body_t = W, V, t
+
+        # ---- proportional joint spacing ----
+        # MediaPipe places its hip landmarks wider than a rig's hip joints.  Copying limb directions
+        # from those points makes knees and feet converge and cross.  The landmark hip / shoulder
+        # spacing is rescaled to the rig's own proportions (relative to limb length), so knees, feet
+        # and hands land where the actor's are relative to the body.
+        HJ = {23: W[23], 24: W[24], 11: W[11], 12: W[12]}
+        if getattr(settings, "proportion_fix", True):
+            for key, a, b, chain_a, chain_b, ratio in (
+                    ("hip", 23, 24, (23, 25, 27), (24, 26, 28), info.get("hip_ratio")),
+                    ("sh", 11, 12, (11, 13, 15), (12, 14, 16), info.get("sh_ratio"))):
+                if not ratio:
+                    continue
+                if min(V[i] for i in chain_a + chain_b) > 0.6:
+                    lm_len = 0.5 * sum((W[c[k + 1]] - W[c[k]]).length for c in (chain_a, chain_b) for k in (0, 1))
+                    width = (W[a] - W[b]).length
+                    if lm_len > 1e-4 and width > 1e-4:
+                        target = max(0.55, min(1.2, ratio * lm_len / width))
+                        self._prop[key] += (target - self._prop[key]) * 0.1
+                sc = self._prop[key]
+                mid, half = 0.5 * (W[a] + W[b]), 0.5 * (W[a] - W[b])
+                HJ[a], HJ[b] = mid + half * sc, mid - half * sc
 
         sh_l, sh_r = W[11], W[12]
         hip_l, hip_r = W[23], W[24]
@@ -1025,7 +1109,7 @@ class RigifySolver:
                     for n in (u_name, f_name, h_name):
                         self._hold_or_relax(arm_obj, n, t, settings)
                     continue
-                u_dir = W[i_el] - W[i_sh]
+                u_dir = W[i_el] - HJ[i_sh]
                 f_dir = (W[i_wr] - W[i_el]) if V[i_wr] >= 0.45 else u_dir.copy()
                 if settings.limb_mode != "IK" and u_name and f_name:
                     self._solve_hinge_chain(arm_obj, info, u_name, f_name, u_dir, f_dir, t, influence,
@@ -1068,21 +1152,11 @@ class RigifySolver:
                     for n in (th, sh, ft):
                         self._hold_or_relax(arm_obj, n, t, settings)
                     continue
-                sgn = 1.0 if side == "L" else -1.0
-                t_raw = W[i_kn] - W[i_hip]
-                # Attenuate monocular inward adduction (prevents knock-knees / leg crossing while walking;
-                # outward abduction / side kicks remain 100% untouched).
-                inw_t = -sgn * t_raw.dot(arm_left)
-                if inw_t > 0.0:
-                    t_raw = t_raw + arm_left * (sgn * inw_t * 0.80)
-                t_dir = clamp_direction_to_cone(t_raw, arm_down, 1.45)
-
+                # Accuracy-first: landmark directions are used as tracked.  Only a very wide sanity cone
+                # remains (rejects impossible flips from a mis-detected frame, never limits real motion).
+                t_dir = clamp_direction_to_cone(W[i_kn] - HJ[i_hip], arm_down, 2.5)
                 if V[i_an] >= 0.5:
-                    s_raw = W[i_an] - W[i_kn]
-                    inw_s = -sgn * s_raw.dot(arm_left)
-                    if inw_s > 0.0:
-                        s_raw = s_raw + arm_left * (sgn * inw_s * 0.72)
-                    s_dir = clamp_direction_to_cone(s_raw, arm_down, 1.6)
+                    s_dir = clamp_direction_to_cone(W[i_an] - W[i_kn], arm_down, 2.7)
                 else:
                     s_dir = t_dir
 
@@ -1099,12 +1173,9 @@ class RigifySolver:
                             h0, h_post = hinges          # ankle hinge ~ parallel to the knee hinge
                         else:
                             h0 = h_post = arm_left
-                        # Damp noisy monocular lateral foot splay so feet track cleanly forward
-                        lat_f = foot_dir.dot(h_post)
-                        foot_dir = foot_dir - h_post * (lat_f * 0.70)
                         fm = align_rot(rr[ft].col[1].xyz, h0, foot_dir, h_post)
-                        self._set_world(arm_obj, info, ft, fm @ rr[ft], t, influence, "body", 0.02,
-                                        limit=lambda q: limit_quat_angle(q, 0.65))
+                        self._set_world(arm_obj, info, ft, fm @ rr[ft], t, influence, "body", 0.0,
+                                        limit=lambda q: limit_quat_angle(q, 1.2))
                     else:
                         self._hold_or_relax(arm_obj, ft, t, settings)
 
@@ -1149,7 +1220,7 @@ class RigifySolver:
             # Clamp & smoothly filter forearm pronation/supination so it never snaps or oscillates
             tw_clamped = max(-1.55, min(1.55, tw_ang))
             prev_tw = self._forearm_twist.get(side, 0.0)
-            tw_smooth = prev_tw + 0.35 * (tw_clamped - prev_tw)
+            tw_smooth = prev_tw + (1.0 - 0.65 * self._dz_scale.get("hands", 1.0)) * (tw_clamped - prev_tw)
             self._forearm_twist[side] = tw_smooth
             if abs(tw_smooth) > 0.015:
                 fw = self.posed_world[f_name]
@@ -1175,7 +1246,8 @@ class RigifySolver:
         if influence < 0.999:
             q = _ID_Q.slerp(q, influence)
         mc, beta = self._qf_params["hands"]
-        q = self.quat_filter.filter(h_name, q, t, min_cutoff=mc, beta=beta, deadzone_rad=0.01)
+        q = self.quat_filter.filter(h_name, q, t, min_cutoff=mc, beta=beta,
+                                    deadzone_rad=0.01 * self._dz_scale.get("hands", 1.0))
         self._apply_quat(pb, q)
         self.posed_world[h_name] = pf @ q.to_matrix()
         self._world_memo.clear()
@@ -1209,6 +1281,8 @@ class RigifySolver:
             R_b = _MP_FACE_TO_BL @ r3 @ _MP_FACE_TO_BL.transposed()
             if mirror:
                 R_b = _MIRROR_X @ R_b @ _MIRROR_X
+            if getattr(settings, "auto_level", True):
+                R_b = self.level @ R_b
 
             if self._calib_head:
                 self.calib_head_mat = R_b.copy()
@@ -1427,7 +1501,20 @@ class RigifySolver:
             flt = self.f_hand_l if side == "L" else self.f_hand_r
             fh = flt(raw, t)
             body_rest = info["body_rest"]
-            P = [body_rest @ (C @ mp_to_blender_vec(fh[i * 3: i * 3 + 3], mirror)) for i in range(21)]
+            Lv = self.level if getattr(settings, "auto_level", True) else Matrix.Identity(3)
+            P = [body_rest @ (C @ (Lv @ mp_to_blender_vec(fh[i * 3: i * 3 + 3], mirror))) for i in range(21)]
+            # The hand model's own depth is unreliable relative to the body (it tilts small / distant
+            # hands by 20-30 deg).  When the body tracker sees this hand, its wrist -> knuckles direction
+            # sets where the hand points; the hand model still provides palm twist and every finger.
+            BW, BV = self._body_W, self._body_V
+            if getattr(settings, "hand_body_align", True) and BW is not None and self._body_t == t:
+                i_wr, i_ix, i_pk = (15, 19, 17) if side == "L" else (16, 20, 18)
+                if min(BV[i_wr], BV[i_ix], BV[i_pk]) > 0.5:
+                    body_dir = 0.5 * (BW[i_ix] + BW[i_pk]) - BW[i_wr]
+                    hand_dir = P[9] - P[0]
+                    if body_dir.length_squared > 1e-10 and hand_dir.length_squared > 1e-10:
+                        R_fix = hand_dir.rotation_difference(body_dir).to_matrix()
+                        P = [R_fix @ q for q in P]
 
             live = frame_from(P[9] - P[0], P[5] - P[17])
             rest = info["palm_rest"].get(side)

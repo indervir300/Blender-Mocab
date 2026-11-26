@@ -1,4 +1,4 @@
-"""X-Ray Rigify Mocap Studio — Blender Add-on / Extension (v3).
+"""X-Ray Rigify Mocap Studio — Blender Add-on / Extension (v4).
 
 Turns any smartphone (or laptop webcam) into a wireless, suit-free full-body +
 21-point dual-hand + 52-blendshape facial motion capture studio that streams live
@@ -8,7 +8,7 @@ into a Blender Rigify (or generic humanoid) character over Wi-Fi.
 bl_info = {
     "name": "X-Ray Rigify Mocap Studio (Mobile Live Tracker)",
     "author": "X-Ray Mocap Studio",
-    "version": (3, 2, 0),
+    "version": (4, 0, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Mocap",
     "description": "Suit-free full-body, 21-point hand and 52-blendshape face motion capture from your phone browser onto a Rigify rig.",
@@ -105,9 +105,8 @@ def _on_mode_updated(self, context):
 def _on_smooth_preset(self, context):
     p = self.smooth_preset
     vals = {
-        "RESPONSIVE": (0.30, 0.25, 0.30),
-        "BALANCED": (0.55, 0.45, 0.50),
-        "CINEMATIC": (0.80, 0.70, 0.75),
+        "ACCURATE": (0.15, 0.15, 0.20),
+        "RAW": (0.0, 0.0, 0.0),
     }.get(p)
     if vals:
         self.smooth_body, self.smooth_hands, self.smooth_face = vals
@@ -193,21 +192,32 @@ class MOCAP_PG_Settings(bpy.types.PropertyGroup):
 
     # ---- tuning ----
     smooth_preset: EnumProperty(
-        name="Smoothing Preset",
-        items=[("RESPONSIVE", "Responsive", "Lowest latency (live performance)"),
-               ("BALANCED", "Balanced", "Good default"),
-               ("CINEMATIC", "Cinematic", "Smoothest motion for recording"),
+        name="Filtering",
+        items=[("ACCURATE", "Accurate", "Zero-lag: follows the tracking data exactly, only sub-degree sensor noise is damped"),
+               ("RAW", "Raw", "No filtering at all: the rig shows every tracked sample as received"),
                ("CUSTOM", "Custom", "Use the sliders below")],
-        default="BALANCED", update=_on_smooth_preset,
+        default="ACCURATE", update=_on_smooth_preset,
     )
-    smooth_body: FloatProperty(name="Body Smoothing", default=0.55, min=0.02, max=0.98, subtype="FACTOR")
-    smooth_hands: FloatProperty(name="Hand Smoothing", default=0.45, min=0.02, max=0.98, subtype="FACTOR")
-    smooth_face: FloatProperty(name="Face Smoothing", default=0.50, min=0.02, max=0.98, subtype="FACTOR")
-    depth_trust: FloatProperty(name="Depth Trust", default=0.7, min=0.0, max=1.0, subtype="FACTOR",
-                               description="How much to trust monocular depth (lower = flatter but steadier limbs)")
-    hip_strength: FloatProperty(name="Hip Rotation", default=0.8, min=0.0, max=1.0, subtype="FACTOR")
+    smooth_body: FloatProperty(name="Body Smoothing", default=0.15, min=0.0, max=0.95, subtype="FACTOR",
+                               description="0 = raw. Higher values add smoothing and latency")
+    smooth_hands: FloatProperty(name="Hand Smoothing", default=0.15, min=0.0, max=0.95, subtype="FACTOR",
+                                description="0 = raw. Higher values add smoothing and latency")
+    smooth_face: FloatProperty(name="Face Smoothing", default=0.20, min=0.0, max=0.95, subtype="FACTOR",
+                               description="0 = raw. Higher values add smoothing and latency")
+    depth_trust: FloatProperty(name="Depth Trust", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+                               description="1 = use tracked depth exactly. Lower flattens limbs toward the camera plane")
+    auto_level: BoolProperty(name="Auto-Level Camera", default=True,
+                             description="Remove camera pitch / roll automatically (estimated from the upright body axis), "
+                                         "so a tilted phone or webcam never tilts the character")
+    proportion_fix: BoolProperty(name="Match Rig Proportions", default=True,
+                                 description="Rescale tracked hip / shoulder spacing to the rig's proportions so knees, feet "
+                                             "and hands land where the actor's are (prevents crossed legs)")
+    hand_body_align: BoolProperty(name="Align Hands to Body", default=True,
+                                  description="Use the body tracker for where each hand points (the hand model's depth is "
+                                              "unreliable for small hands); fingers and palm twist still come from the hand model")
+    hip_strength: FloatProperty(name="Hip Rotation", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
     spine_strength: FloatProperty(name="Spine Bend / Twist", default=1.0, min=0.0, max=1.5)
-    shoulder_strength: FloatProperty(name="Shoulder Shrug", default=0.5, min=0.0, max=1.0, subtype="FACTOR")
+    shoulder_strength: FloatProperty(name="Shoulder Shrug", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
     finger_strength: FloatProperty(name="Finger Curl Strength", default=1.0, min=0.3, max=1.6)
     forearm_twist: FloatProperty(name="Forearm Twist Share", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
                                  description="Portion of wrist twist moved into the forearm (prevents candy-wrapped wrists)")
@@ -234,6 +244,9 @@ class MOCAP_PG_Settings(bpy.types.PropertyGroup):
         default="REALTIME",
     )
     record_shapekeys: BoolProperty(name="Record Shape Keys", default=True)
+    match_scene_fps: BoolProperty(name="Match Scene FPS to Source", default=True,
+                                  description="When recording starts, set the scene frame rate to the source frame rate "
+                                              "(video file FPS or live camera rate) so every captured frame gets its own keyframe")
 
 
 # ----------------------------------------------------------------------------- Frame merge + timer
@@ -264,10 +277,15 @@ def _merge_frames(frames, cfg, rig):
         elif mtype == "frame":
             t_msg = msg.get("t", 0)
             if "last_t" in _MERGED and t_msg < _MERGED["last_t"] - 500:
+                src = _MERGED.get("src_fps")
                 _MERGED.clear()
+                if src:
+                    _MERGED["src_fps"] = src
             _MERGED["last_t"] = t_msg
             if msg.get("calibrate"):
                 calibrate = True
+            if msg.get("src_fps"):
+                _MERGED["src_fps"] = msg["src_fps"]
             for k in ("pose", "face"):
                 if k in msg:
                     _MERGED[k] = msg[k]
@@ -308,6 +326,77 @@ def _find_rig(scene, cfg):
     return None
 
 
+_STD_FPS = (24, 25, 30, 48, 50, 60)
+
+
+def _source_fps():
+    """Best estimate of the incoming frame rate: exact for video files, measured for live cameras."""
+    src = _MERGED.get("src_fps")
+    if src:
+        return float(src)
+    return _BUS.live_rate()
+
+
+def _apply_scene_fps(scene, fps):
+    """Set the scene rate to the source rate (exact integer, NTSC 23.976/29.97/59.94, else nearest standard)."""
+    if fps < 5:
+        return
+    if abs(fps - round(fps)) < 0.03 and round(fps) <= 120:
+        scene.render.fps, scene.render.fps_base = int(round(fps)), 1.0
+    elif round(fps * 1.001) in (24, 30, 60) and abs(fps * 1.001 - round(fps * 1.001)) < 0.03:
+        scene.render.fps, scene.render.fps_base = int(round(fps * 1.001)), 1.001
+    else:
+        scene.render.fps, scene.render.fps_base = min(_STD_FPS, key=lambda f: abs(f - fps)), 1.0
+
+
+def _solve_and_key(scene, cfg, rig, frame):
+    """Solve one merged frame onto the rig and keyframe it when recording."""
+    if not cfg.recording:
+        _detach_foreign_action(rig)
+    else:
+        ad = getattr(rig, "animation_data", None)
+        if ad is None or ad.action is None or not ad.action.name.startswith("MocapTake_"):
+            _new_take(scene, rig)
+    rec_frame = None
+    if cfg.recording:
+        t = frame.get("t", 0) * 0.001
+        if _REC["t0"] is None or t < _REC["t0"]:
+            if cfg.match_scene_fps and _REC["t0"] is None:
+                _apply_scene_fps(scene, _source_fps())
+            _REC["t0"] = t
+            _REC["f0"] = scene.frame_current
+            _REC["last"] = None
+        if cfg.record_timing == "REALTIME":
+            fps = scene.render.fps / max(1e-6, scene.render.fps_base)
+            f = _REC["f0"] + int(round((t - _REC["t0"]) * fps))
+        elif cfg.record_timing == "PACKET":
+            f = scene.frame_current + (1 if _REC["last"] is not None else 0)
+        else:
+            f = scene.frame_current
+        if f != scene.frame_current:
+            scene.frame_current = f
+        rec_frame = f
+    t0 = time.perf_counter()
+    try:
+        _SOLVER.apply_frame(rig, frame, cfg)
+        if rec_frame is not None and (rec_frame != _REC["last"] or cfg.record_timing == "STATIC"):
+            _SOLVER.insert_keyframes(rig, rec_frame, cfg.record_shapekeys)
+            _REC["last"] = rec_frame
+    except Exception as ex:      # never kill the timer on a bad frame
+        _BUS.last_error = repr(ex)
+        print("[Mocap] solver error:", repr(ex))
+    dt = (time.perf_counter() - t0) * 1000.0
+    _STATS["solve_ms"] = _STATS["solve_ms"] * 0.9 + dt * 0.1
+    st = _SOLVER.stats
+    _STATS["parts"] = " ".join(p for p, on in (("Body", st.get("body")), ("Face", st.get("face")),
+                                                ("Hands:" + st.get("hands", ""), bool(st.get("hands")))) if on)
+    _STATS["applied"] += 1
+    _STATS["last_apply"] = time.time()
+
+
+_MAX_RECORD_BACKLOG = 24      # frames solved one-by-one per tick while recording
+
+
 def _timer_tick():
     global _TIMER_RUNNING
     scene = getattr(bpy.context, "scene", None)
@@ -320,47 +409,25 @@ def _timer_tick():
     frames = _BUS.drain()
     if frames:
         rig = _find_rig(scene, cfg)
-        frame = _merge_frames(frames, cfg, rig)
-        if frame and rig and rig.mode in ("OBJECT", "POSE"):
-            if not cfg.recording:
-                _detach_foreign_action(rig)
-            else:
-                ad = getattr(rig, "animation_data", None)
-                if ad is None or ad.action is None or not ad.action.name.startswith("MocapTake_"):
-                    _new_take(scene, rig)
-            rec_frame = None
-            if cfg.recording:
-                t = frame.get("t", 0) * 0.001
-                if _REC["t0"] is None or t < _REC["t0"]:
-                    _REC["t0"] = t
-                    _REC["f0"] = scene.frame_current
-                    _REC["last"] = None
-                if cfg.record_timing == "REALTIME":
-                    fps = scene.render.fps / max(1e-6, scene.render.fps_base)
-                    f = _REC["f0"] + int(round((t - _REC["t0"]) * fps))
-                elif cfg.record_timing == "PACKET":
-                    f = scene.frame_current + (1 if _REC["last"] is not None else 0)
-                else:
-                    f = scene.frame_current
-                if f != scene.frame_current:
-                    scene.frame_current = f
-                rec_frame = f
-            t0 = time.perf_counter()
-            try:
-                _SOLVER.apply_frame(rig, frame, cfg)
-                if rec_frame is not None and (rec_frame != _REC["last"] or cfg.record_timing == "STATIC"):
-                    _SOLVER.insert_keyframes(rig, rec_frame, cfg.record_shapekeys)
-                    _REC["last"] = rec_frame
-            except Exception as ex:      # never kill the timer on a bad frame
-                _BUS.last_error = repr(ex)
-                print("[Mocap] solver error:", repr(ex))
-            dt = (time.perf_counter() - t0) * 1000.0
-            _STATS["solve_ms"] = _STATS["solve_ms"] * 0.9 + dt * 0.1
-            st = _SOLVER.stats
-            _STATS["parts"] = " ".join(p for p, on in (("Body", st.get("body")), ("Face", st.get("face")),
-                                                        ("Hands:" + st.get("hands", ""), bool(st.get("hands")))) if on)
-            _STATS["applied"] += 1
-            _STATS["last_apply"] = time.time()
+        usable = rig is not None and rig.mode in ("OBJECT", "POSE")
+        if cfg.recording and usable:
+            # Recording: every packet gets solved and keyed at its own timestamp (no dropped frames).
+            # Frame-exact video packets are never skipped; live packets only if Blender fell far behind.
+            n_live = sum(1 for m in frames if m.get("type") == "frame" and not m.get("exact"))
+            skip = max(0, n_live - _MAX_RECORD_BACKLOG)
+            for msg in frames:
+                if msg.get("type") == "frame" and not msg.get("exact") and skip > 0:
+                    skip -= 1
+                    _merge_frames([msg], cfg, rig)      # keep stream state current, do not solve
+                    continue
+                frame = _merge_frames([msg], cfg, rig)
+                if frame and cfg.recording:
+                    _solve_and_key(scene, cfg, rig, frame)
+        else:
+            # Live: collapse the burst to the newest state (lowest latency).
+            frame = _merge_frames(frames, cfg, rig)
+            if frame and usable:
+                _solve_and_key(scene, cfg, rig, frame)
 
         _update_status_payload(scene)
         wm = bpy.context.window_manager
@@ -370,7 +437,7 @@ def _timer_tick():
                     area.tag_redraw()
 
     if (_SERVER and _SERVER.running) or _DEMO_RUNNING:
-        return 0.008 if frames else 0.016
+        return 0.004 if frames else 0.008
     _TIMER_RUNNING = False
     return None
 
@@ -728,7 +795,7 @@ class MOCAP_PT_Tuning(_MocapPanel, bpy.types.Panel):
         layout = self.layout
         cfg = context.scene.mocap_studio
         b = layout.box()
-        b.label(text="Smoothing (One-Euro + deadzone)", icon="MOD_SMOOTH")
+        b.label(text="Filtering (0 = raw tracking)", icon="MOD_SMOOTH")
         c = b.column(align=True)
         c.prop(cfg, "smooth_body", slider=True)
         c.prop(cfg, "smooth_hands", slider=True)
@@ -736,6 +803,9 @@ class MOCAP_PT_Tuning(_MocapPanel, bpy.types.Panel):
         b = layout.box()
         b.label(text="Body", icon="ARMATURE_DATA")
         c = b.column(align=True)
+        c.prop(cfg, "auto_level")
+        c.prop(cfg, "proportion_fix")
+        c.prop(cfg, "hand_body_align")
         c.prop(cfg, "depth_trust", slider=True)
         c.prop(cfg, "hip_strength", slider=True)
         c.prop(cfg, "spine_strength", slider=True)
@@ -774,6 +844,8 @@ class MOCAP_PT_Record(_MocapPanel, bpy.types.Panel):
         row.prop(cfg, "recording", toggle=True, icon="REC" if cfg.recording else "RADIOBUT_OFF",
                  text=f"Recording… frame {context.scene.frame_current}" if cfg.recording else "Record Live Keyframes")
         layout.prop(cfg, "record_timing")
+        if cfg.record_timing == "REALTIME":
+            layout.prop(cfg, "match_scene_fps")
         layout.prop(cfg, "record_shapekeys")
         row = layout.row(align=True)
         row.operator("mocap.new_take", icon="ADD", text="New Take")

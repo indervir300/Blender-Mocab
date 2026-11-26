@@ -10,6 +10,7 @@ class OneEuro:
     * min_cutoff: lower = smoother when standing still (Hz)
     * beta:       higher = less lag when moving fast
     * deadzone:   ignore sub-millimeter / sub-degree micro-jitter when stationary
+    * min_cutoff=None bypasses filtering entirely (raw tracking, zero added latency)
     """
 
     def __init__(self, min_cutoff=1.1, beta=0.25, d_cutoff=1.0, deadzone=0.0):
@@ -37,6 +38,10 @@ class OneEuro:
             return list(values)
         if t == self.t:
             return list(self.x)
+        if self.min_cutoff is None:
+            self.x = list(values)
+            self.t = t
+            return list(values)
         if t < self.t:
             # Timestamp jumped backwards (e.g. video looped or client reconnected):
             # keep smoothing continuity instead of snapping to raw unfiltered input.
@@ -88,6 +93,11 @@ class BoneQuatFilter:
             return q
         if t == t_prev:
             return prev
+        if min_cutoff is None and deadzone_rad <= 0.0:
+            q = target_q.normalized()
+            self.q_state[bname] = q
+            self.t_state[bname] = t
+            return q
         if t < t_prev:
             dt = 1.0 / 30.0
         else:
@@ -109,6 +119,10 @@ class BoneQuatFilter:
             tq = prev.slerp(tq, ratio)
             ang *= ratio
 
+        if min_cutoff is None:
+            out = tq.normalized()
+            self.q_state[bname] = out
+            return out
         vel = ang / dt
         cutoff = min_cutoff + beta * vel
         tau = 1.0 / (2.0 * math.pi * max(0.05, cutoff))

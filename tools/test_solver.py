@@ -18,7 +18,7 @@ sys.path.insert(0, ROOT)
 
 import bpy  # noqa: E402
 import addon_utils  # noqa: E402
-from mathutils import Vector  # noqa: E402
+from mathutils import Matrix, Vector  # noqa: E402
 
 import mobile_mocap  # noqa: E402
 from mobile_mocap import retarget, demo_stream  # noqa: E402
@@ -67,6 +67,9 @@ class S:
     lost_hold_time = 0.5
     lost_relax = True
     track_arms_with_hands = True
+    auto_level = False          # raw-geometry checks; auto-level has its own tests
+    proportion_fix = True
+    hand_body_align = True
 
 
 def mp(v):
@@ -187,6 +190,7 @@ def run():
     # forearm pointing up so the palm-up hand needs no wrist clamping
     f_l2 = Vector((0.0, -0.15, 1.0)).normalized()
     pose3 = build_pose(u_l, f_l2, u_r, f_r, t_r, s_r, t_r, s_r)
+    S.hand_body_align = False        # this block verifies the hand-model -> rig mapping itself
     hand_flat, HP = build_hand_left(0.45)
     stream({"type": "frame", "pose": pose3, "hands": {"L": hand_flat}}, 80)
     a = ang(world_y("DEF-hand.L"), (HP[9] - HP[0]).normalized())
@@ -257,6 +261,8 @@ def run():
     S.mirror = False
     S.tracking_mode = "FULL"
 
+    S.hand_body_align = True
+
     # externally rotated / overhead waving arm must NOT snap straight
     u_wave = Vector((0.85, 0.1, 0.5)).normalized()
     f_wave = Vector((0.1, 0.35, 0.93)).normalized()
@@ -271,6 +277,58 @@ def run():
     solver.apply_frame(rig, {"type": "frame", "t": 100, "pose": pose_wave}, S)  # duplicate timestamp
     q_chk = pbs["upper_arm_fk.L"].rotation_quaternion
     check("video loop / duplicate timestamp stability", not any(math.isnan(v) for v in q_chk))
+
+    # ---------------- 2b. real-camera corrections ----------------
+    down = Vector((0.0, 0.0, -1.0))
+    arm_dn_l = Vector((0.15, 0.0, -1.0)).normalized()
+    arm_dn_r = Vector((-0.15, 0.0, -1.0)).normalized()
+    stand = build_pose(arm_dn_l, arm_dn_l, arm_dn_r, arm_dn_r, down, down, down, down)
+
+    def tilt(pose, deg):
+        """Simulate a camera pitched by `deg`: rotate every world landmark about the camera X axis."""
+        out = dict(pose)
+        w = list(pose["w"])
+        c, s_ = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        for i in range(33):
+            y, z = w[i * 3 + 1], w[i * 3 + 2]
+            w[i * 3 + 1], w[i * 3 + 2] = y * c - z * s_, y * s_ + z * c
+        out["w"] = w
+        return out
+
+    S.auto_level = True
+    solver._reset_level()
+    stream({"type": "frame", "pose": tilt(stand, 12.0)}, 90)
+    a = ang(world_y("DEF-thigh.L"), down)
+    check("auto-level removes 12 deg camera pitch (standing thigh vertical)", a < 2.5, f"{a:.1f} deg")
+    S.auto_level = False
+    solver._reset_level()
+    stream({"type": "frame", "pose": tilt(stand, 12.0)}, 40)
+    a_off = ang(world_y("DEF-thigh.L"), down)
+    check("without auto-level the camera pitch shows", a_off > 8.0, f"{a_off:.1f} deg")
+
+    # landmark hips (0.2 apart) wider than the rig's: feet must keep the actor's spacing, never cross
+    stream({"type": "frame", "pose": stand}, 60)
+    mw = rig.matrix_world
+    ank = lambda n: mw @ pbs[n].tail
+    rig_leg = (mw @ pbs["DEF-thigh.L"].head - ank("DEF-shin.L.001" if "DEF-shin.L.001" in pbs else "DEF-shin.L")).length
+    gap_rig = (ank("DEF-shin.L.001" if "DEF-shin.L.001" in pbs else "DEF-shin.L")
+               - ank("DEF-shin.R.001" if "DEF-shin.R.001" in pbs else "DEF-shin.R")).x / rig_leg
+    gap_lm = 0.2 / 0.84
+    check("feet keep the actor's spacing (proportional hips)", abs(gap_rig - gap_lm) < 0.04,
+          f"rig {gap_rig:.3f} vs actor {gap_lm:.3f} of leg length")
+
+    # hand model tilted 30 deg away from the body tracker's hand direction -> follows the body
+    f_up = Vector((0.0, -0.15, 1.0)).normalized()
+    pose_h = build_pose(u_l, f_up, u_r, f_r, t_r, s_r, t_r, s_r)
+    _, HPt = build_hand_left(0.3)
+    rot30 = Matrix.Rotation(math.radians(30.0), 3, "X")
+    tilted = []
+    for p in HPt:
+        tilted.extend(mp(rot30 @ p))
+    stream({"type": "frame", "pose": pose_h, "hands": {"L": tilted}}, 60)
+    palm_dir = (mw @ pbs["DEF-f_middle.01.L"].head) - (mw @ pbs["DEF-hand.L"].head)
+    a = ang(palm_dir, f_up)
+    check("hand direction follows the body tracker (hand-model depth bias removed)", a < 4.0, f"{a:.1f} deg")
 
     # ---------------- 3. mode coverage + demo stream ----------------
     for mode in ("FULL", "UPPER", "HANDS", "FACE"):

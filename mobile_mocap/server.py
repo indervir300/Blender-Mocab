@@ -1,7 +1,7 @@
 """Tiny threaded HTTPS + WebSocket server (standard library only).
 
 * GET  /          -> the phone tracker page (web/index.html)
-* GET  /<asset>   -> whitelisted static assets from web/ (app.js, app.css, anatomy data), gzip + cached
+* GET  /<asset>   -> whitelisted static assets from web/ (app.js, app.css, pack.js, worker.js), gzip + cached
 * GET  /ws        -> WebSocket; the phone streams one JSON message per video frame
 * POST /frame     -> fallback transport if WebSockets are blocked (same JSON)
 * GET  /status    -> JSON status
@@ -30,6 +30,8 @@ STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
+    "pack.js": "text/javascript; charset=utf-8",
+    "worker.js": "text/javascript; charset=utf-8",
 }
 _STATIC_CACHE = {}       # name -> (mtime, raw bytes, gzip bytes)
 

@@ -1,570 +1,485 @@
-// Mocap Studio — Camera & Video Live Tracker Client (v3.1.0)
-// Streams MediaPipe Pose + Hands + Face results to the Blender add-on over WebSocket.
+// Mocap Studio web client (v4): camera / video / demo -> MediaPipe -> Blender over WebSocket.
+//
+// Accuracy-first pipeline:
+// * Every enabled model (pose, hands, face) runs on every processed frame.
+// * Each model runs in its own Web Worker (GPU), in parallel: a frame costs the slowest model,
+//   not the sum of all three. Falls back to the main thread per model when a worker can't use the GPU.
+// * Hands are paired to the body wrists of the SAME frame (no left/right swaps).
+// * Video files can be captured frame-exact: every source frame is tracked once and sent with its
+//   exact media timestamp + source FPS, so Blender keys one keyframe per video frame.
 
-const VERSION = "3.2.0";
+const VERSION = "4.0.0";
 const $ = id => document.getElementById(id);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
-const statusEl = $("status"), video = $("video"), stage = $("stage");
-const hudCanvas = $("hud"), hudCtx = hudCanvas.getContext("2d");
-
-function setStatus(text, cls) {
-  statusEl.textContent = text;
-  statusEl.className = "rounded-xl border border-white/5 bg-ink-900/70 px-4 py-2.5 text-sm text-slate-300 " + (cls || "");
-}
+const video = $("video"), stage = $("stage"), hud = $("hud"), g = hud.getContext("2d");
 $("ver").textContent = "v" + VERSION;
 
 const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 const MODELS = "https://storage.googleapis.com/mediapipe-models/";
-const FACE_MODEL = MODELS + "face_landmarker/face_landmarker/float16/1/face_landmarker.task";
-const HAND_MODEL = MODELS + "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
-const POSE_MODELS = {
-  lite: MODELS + "pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
-  full: MODELS + "pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
-  heavy: MODELS + "pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task",
+const MODEL_URL = {
+  face: MODELS + "face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+  hand: MODELS + "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+  pose_full: MODELS + "pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+  pose_heavy: MODELS + "pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task",
 };
-const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (navigator.userAgentData && navigator.userAgentData.mobile);
+const KINDS = ["pose", "hand", "face"];
+const KIND_LABEL = { pose: "Body", hand: "Hands", face: "Face" };
+const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || !!(navigator.userAgentData && navigator.userAgentData.mobile);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const r4 = v => Math.round(v * 10000) / 10000;
 
 // ======================================================================= Settings
 const DEFAULTS = {
   mode: "FULL", trackBody: true, trackHands: true, trackFace: true, mirror: true,
-  overlay: "all", recCountdown: 0, tab: "capture",
-  profile: "balanced", poseModel: "lite", camRes: IS_MOBILE ? "480" : "720", camFps: "30",
+  overlay: "all", recCountdown: 0, poseModel: "full", camRes: "720", camFps: "30",
+  engine: "auto", videoFps: "auto",
 };
-let S = Object.assign({}, DEFAULTS);
+const STORE = "mocap_studio_v4";
+const S = Object.assign({}, DEFAULTS);
 try {
-  const saved = JSON.parse(localStorage.getItem("mocap_studio_v31") || "{}");
+  const saved = JSON.parse(localStorage.getItem(STORE) || "{}");
   for (const k of Object.keys(DEFAULTS)) if (k in saved) S[k] = saved[k];
 } catch (e) { /* storage blocked */ }
-function save() { try { localStorage.setItem("mocap_studio_v31", JSON.stringify(S)); } catch (e) { /* ignore */ } }
+if (!MODEL_URL["pose_" + S.poseModel]) S.poseModel = "full";
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) { /* ignore */ } };
 
-// ======================================================================= Source State
-// sourceKind: null | "camera" | "video" | "demo"
-let sourceKind = null;
-let facingMode = "user";
-let videoObjectURL = null;
-let autoStopRecOnVideoEnd = false;
-let isSeeking = false;
+const statusEl = $("status");
+let lastStatus = "";
+function setStatus(text, kind) {
+  if (text === lastStatus && statusEl.dataset.kind === (kind || "")) return;
+  lastStatus = text;
+  statusEl.textContent = text;
+  statusEl.dataset.kind = kind || "";
+}
 
-// ======================================================================= Blender Bridge
-let ws = null, wsConnected = false;
-let blender = { rec: false, frame: 1, rig: "", mode: "", solve_ms: 0 };
-let pendingCalibrate = false, localChangeAt = 0;
+// ======================================================================= Blender link
+let ws = null, wsOpen = false, pendingCalibrate = false, localChangeAt = 0;
+let blender = { rec: false, frame: 0 };
 
 function connectBlender() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   try {
     ws = new WebSocket(proto + "//" + location.host + "/ws");
-    ws.onopen = () => {
-      wsConnected = true;
-      $("wsdot").className = "dot ok";
-      $("wstext").textContent = "Blender connected";
-      sendToBlender({ type: "cmd", cmd: "set_mode", mode: S.mode });
-      sendToBlender({ type: "cmd", cmd: "set_mirror", on: S.mirror });
-    };
-    ws.onmessage = ev => {
-      try {
-        const m = JSON.parse(ev.data);
-        if (m.type === "status") onBlenderStatus(m);
-      } catch (e) { /* ignore */ }
-    };
-    ws.onclose = () => {
-      wsConnected = false;
-      $("wsdot").className = "dot warn";
-      $("wstext").textContent = "Reconnecting…";
-      setTimeout(connectBlender, 1500);
-    };
-    ws.onerror = () => {};
   } catch (e) {
     setTimeout(connectBlender, 2000);
+    return;
+  }
+  ws.onopen = () => {
+    wsOpen = true;
+    $("link").dataset.state = "ok";
+    $("linkText").textContent = "Blender connected";
+    send({ type: "cmd", cmd: "set_mode", mode: S.mode });
+    send({ type: "cmd", cmd: "set_mirror", on: S.mirror });
+  };
+  ws.onmessage = ev => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type === "status") onBlenderStatus(m);
+    } catch (e) { /* ignore */ }
+  };
+  ws.onclose = () => {
+    wsOpen = false;
+    $("link").dataset.state = "warn";
+    $("linkText").textContent = "Reconnecting…";
+    setTimeout(connectBlender, 1200);
+  };
+  ws.onerror = () => {};
+}
+
+// Live frames are dropped when the socket backs up (latest pose wins); commands never are.
+function send(obj) {
+  const body = JSON.stringify(obj);
+  if (ws && wsOpen && ws.readyState === 1) {
+    if (obj.type === "cmd" || ws.bufferedAmount < 128 * 1024) ws.send(body);
+  } else if (obj.type === "cmd") {
+    fetch("/frame", { method: "POST", body, headers: { "Content-Type": "application/json" } }).catch(() => {});
   }
 }
 
-function sendToBlender(obj) {
+// Frame-exact capture: wait for the socket instead of dropping, preserving order with commands.
+async function sendReliable(obj) {
   const body = JSON.stringify(obj);
-  if (ws && wsConnected && ws.readyState === 1) {
-    if (ws.bufferedAmount < 192 * 1024 || obj.type === "cmd") ws.send(body);
-  } else if (obj.type === "cmd") {
-    fetch("/frame", { method: "POST", body, headers: { "Content-Type": "application/json" } }).catch(() => {});
+  for (;;) {
+    if (ws && wsOpen && ws.readyState === 1 && ws.bufferedAmount < 64 * 1024) { ws.send(body); return true; }
+    if (exact.cancel) return false;
+    await sleep(wsOpen ? 2 : 100);
   }
 }
 
 function onBlenderStatus(m) {
   blender = m;
   const rec = !!m.rec;
-  $("pillRec").classList.toggle("hidden", !rec);
-  $("rectext").textContent = "REC · F" + m.frame;
+  $("recPill").hidden = !rec;
+  $("recText").textContent = "REC " + m.frame;
   for (const b of $$('[data-act="rec"]')) {
-    b.classList.toggle("is-rec", rec);
-    const l = b.querySelector(".rec-label");
-    if (l) l.textContent = rec ? "Stop" : (b.closest(".fixed") ? "Rec" : "Record");
+    b.classList.toggle("is-on", rec);
+    const l = b.querySelector("span:last-child");
+    if (l) l.textContent = rec ? "Stop" : "Record";
   }
-  $("rigtext").textContent = m.rig ? m.rig : "None";
-  $("wstext").textContent = m.rig ? "Blender live" : "Blender connected";
+  $("rigText").textContent = m.rig || "No rig";
+  $("linkText").textContent = m.rig ? "Blender live" : "Blender connected";
   if (performance.now() - localChangeAt > 1500) {
-    if (m.mode && m.mode !== S.mode) setCaptureMode(m.mode, false);
+    if (m.mode && m.mode !== S.mode) setMode(m.mode, false);
     if (typeof m.mirror === "boolean" && m.mirror !== S.mirror) { S.mirror = m.mirror; save(); syncUI(); }
   }
-  $("bsRig").textContent = m.rig || "–";
-  $("bsMode").textContent = m.mode || "–";
-  $("bsTake").textContent = m.take || "(live only)";
-  $("bsFrame").textContent = m.frame;
-  $("bsFps").textContent = (m.fps || 0) + " /s";
-  $("bsParts").textContent = m.parts || "–";
-  $("statSolve").textContent = m.solve_ms != null ? m.solve_ms : "–";
+  $("bRig").textContent = m.rig || "–";
+  $("bTake").textContent = m.take || "live only";
+  $("bFrame").textContent = m.frame;
+  $("bRate").textContent = (m.fps || 0) + " /s";
+  $("bSolve").textContent = m.solve_ms != null ? m.solve_ms + " ms" : "–";
+  $("bParts").textContent = m.parts || "–";
 }
 
-// ======================================================================= UI Wiring
-function setCaptureMode(mode, notify = true) {
-  S.mode = mode;
-  if (mode === "FACE") { S.trackFace = true; S.trackHands = false; S.trackBody = false; }
-  else if (mode === "HANDS") { S.trackFace = false; S.trackHands = true; S.trackBody = false; }
-  else { S.trackFace = true; S.trackHands = true; S.trackBody = true; }
-  save(); syncUI();
-  if (notify) { localChangeAt = performance.now(); sendToBlender({ type: "cmd", cmd: "set_mode", mode }); }
-  if (sourceKind === "camera" || sourceKind === "video") ensureTrackers();
-}
+// ======================================================================= Inference engines
+// One engine per model kind. Each exposes detect(source, ts) -> Promise<{data, ms}>.
+const engines = {}, loadingEng = {};
+const ms = { pose: 0, hand: 0, face: 0, frame: 0 };
 
-const PROFILE_HELP = {
-  quality: "Every enabled model runs on every frame. Highest accuracy.",
-  balanced: "Lost targets re-search every 3rd frame. Smooth FPS with full tracking quality.",
-  speed: "Alternates face and hands per frame when both are active for higher frame rates.",
-};
-
-function syncUI() {
-  for (const b of $("modebar").children) b.classList.toggle("on", b.dataset.mode === S.mode);
-  $("T_body").checked = S.trackBody;
-  $("T_hands").checked = S.trackHands;
-  $("T_face").checked = S.trackFace;
-  $("T_mirror").checked = S.mirror;
-  $("chipBody").classList.toggle("off", !S.trackBody);
-  $("chipFace").classList.toggle("off", !S.trackFace);
-  $("chipHandL").classList.toggle("off", !S.trackHands);
-  $("chipHandR").classList.toggle("off", !S.trackHands);
-  for (const b of $("profile").children) b.classList.toggle("on", b.dataset.v === S.profile);
-  $("profileHelp").textContent = PROFILE_HELP[S.profile] || "";
-  $("poseModel").value = S.poseModel;
-  $("camRes").value = S.camRes;
-  $("camFps").value = S.camFps;
-  $("overlay").value = S.overlay;
-  $("recCountdown").value = String(S.recCountdown);
-  for (const t of $("tabs").children) t.classList.toggle("on", t.dataset.tab === S.tab);
-  for (const p of $$(".tabpane")) {
-    const on = p.dataset.pane === S.tab;
-    p.classList.toggle("hidden", !on);
-    p.classList.toggle("flex", on);
-  }
-}
-
-for (const b of $("modebar").children) b.onclick = () => setCaptureMode(b.dataset.mode, true);
-for (const t of $("tabs").children) t.onclick = () => { S.tab = t.dataset.tab; save(); syncUI(); };
-$("T_body").onchange = e => { S.trackBody = e.target.checked; save(); syncUI(); if (sourceKind === "camera" || sourceKind === "video") ensureTrackers(); };
-$("T_hands").onchange = e => { S.trackHands = e.target.checked; save(); syncUI(); if (sourceKind === "camera" || sourceKind === "video") ensureTrackers(); };
-$("T_face").onchange = e => { S.trackFace = e.target.checked; save(); syncUI(); if (sourceKind === "camera" || sourceKind === "video") ensureTrackers(); };
-$("T_mirror").onchange = e => {
-  S.mirror = e.target.checked;
-  save();
-  localChangeAt = performance.now();
-  sendToBlender({ type: "cmd", cmd: "set_mirror", on: S.mirror });
-};
-for (const b of $("profile").children) b.onclick = () => { S.profile = b.dataset.v; save(); syncUI(); };
-$("overlay").onchange = e => { S.overlay = e.target.value; save(); };
-$("recCountdown").onchange = e => { S.recCountdown = parseInt(e.target.value, 10) || 0; save(); };
-$("poseModel").onchange = e => { S.poseModel = e.target.value; save(); reloadPose(); };
-$("camRes").onchange = e => { S.camRes = e.target.value; save(); if (sourceKind === "camera") startCamera(facingMode); };
-$("camFps").onchange = e => { S.camFps = e.target.value; save(); if (sourceKind === "camera") startCamera(facingMode); };
-
-function countdown(sec, done) {
-  const cd = $("countdown");
-  if (sec <= 0) { done(); return; }
-  cd.hidden = false; cd.textContent = sec;
-  const iv = setInterval(() => {
-    sec--;
-    if (sec > 0) cd.textContent = sec;
-    else { clearInterval(iv); cd.hidden = true; done(); }
-  }, 900);
-}
-
-const ACTIONS = {
-  calib: () => countdown(sourceKind === "video" ? 0 : 3, () => {
-    pendingCalibrate = true;
-    sendToBlender({ type: "cmd", cmd: "calibrate" });
-    setStatus("Calibrated: current pose set as neutral zero.", "ok");
-  }),
-  rec: () => {
-    if (blender.rec) {
-      autoStopRecOnVideoEnd = false;
-      sendToBlender({ type: "cmd", cmd: "record_set", on: false });
-    } else {
-      countdown(S.recCountdown, () => sendToBlender({ type: "cmd", cmd: "record_set", on: true }));
-    }
-  },
-  take: () => sendToBlender({ type: "cmd", cmd: "new_take" }),
-  reset: () => sendToBlender({ type: "cmd", cmd: "reset_pose" }),
-  loadVideo: () => $("videoFileInput").click(),
-  flip: () => {
-    if (sourceKind === "camera") startCamera(facingMode === "user" ? "environment" : "user");
-    else startCamera("user");
-  },
-  full: () => {
-    const el = document.documentElement;
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
-  },
-};
-for (const b of $$("[data-act]")) b.addEventListener("click", () => ACTIONS[b.dataset.act] && ACTIONS[b.dataset.act]());
-
-window.addEventListener("keydown", e => {
-  if (e.target.closest && e.target.closest("input,select,textarea")) return;
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const k = e.key.toLowerCase();
-  if (k === "c") ACTIONS.calib();
-  else if (k === "r") ACTIONS.rec();
-  else if (k === "f") ACTIONS.full();
-  else if (k === "m") $("T_mirror").click();
-  else if (k === "h") { S.overlay = S.overlay === "none" ? "all" : "none"; save(); syncUI(); }
-  else if (k === " " && sourceKind === "video") { e.preventDefault(); toggleVideoPlay(); }
-  else if ("1234".includes(k)) setCaptureMode(["FULL", "UPPER", "HANDS", "FACE"][+k - 1], true);
-});
-syncUI();
-
-// ======================================================================= Canvas Sizing & HUD
-let W = 640, H = 480;
-const BONES = [[1, 2], [2, 3], [3, 4], [5, 6], [6, 7], [7, 8], [9, 10], [10, 11], [11, 12], [13, 14], [14, 15], [15, 16], [17, 18], [18, 19], [19, 20]];
-const PALM = [[0, 1], [0, 5], [0, 17], [5, 9], [9, 13], [13, 17]];
-const UPPER_LINKS = [[11, 12], [11, 23], [12, 24], [23, 24], [11, 13], [13, 15], [12, 14], [14, 16], [15, 19], [16, 20]];
-const LOWER_LINKS = [[23, 25], [25, 27], [27, 31], [27, 29], [29, 31], [24, 26], [26, 28], [28, 32], [28, 30], [30, 32]];
-
-function resize() {
-  const r = stage.getBoundingClientRect();
-  W = Math.max(2, Math.round(r.width));
-  H = Math.max(2, Math.round(r.height));
-  hudCanvas.width = W;
-  hudCanvas.height = H;
-}
-new ResizeObserver(resize).observe(stage);
-
-function getVideoRect() {
-  // Exact letterboxed rect of object-contain video so HUD aligns 100% with video pixels
-  const vw = video.videoWidth || W, vh = video.videoHeight || H;
-  const va = vw / vh, sa = W / H;
-  let rw, rh, ox, oy;
-  if (va > sa) { rw = W; rh = W / va; ox = 0; oy = (H - rh) * 0.5; }
-  else { rh = H; rw = H * va; ox = (W - rw) * 0.5; oy = 0; }
-  return { ox, oy, rw, rh };
-}
-
-function drawBodyHUD(g, poseScr, flip, vr) {
-  const px = i => vr.ox + (flip ? 1 - poseScr[i].x : poseScr[i].x) * vr.rw;
-  const py = i => vr.oy + poseScr[i].y * vr.rh;
-  const vis = i => (poseScr[i].visibility === undefined ? 1 : poseScr[i].visibility) >= 0.45;
-  const links = S.mode === "FULL" ? UPPER_LINKS.concat(LOWER_LINKS) : UPPER_LINKS;
-  g.lineCap = g.lineJoin = "round";
-  g.strokeStyle = "rgba(34,211,238,0.28)"; g.lineWidth = 8;
-  g.beginPath();
-  for (const [a, b] of links) if (vis(a) && vis(b)) { g.moveTo(px(a), py(a)); g.lineTo(px(b), py(b)); }
-  g.stroke();
-  g.strokeStyle = "rgba(207,250,254,0.95)"; g.lineWidth = 2.6;
-  g.stroke();
-  if (vis(11) && vis(12) && vis(23) && vis(24)) {
-    g.strokeStyle = "rgba(52,211,153,0.9)"; g.lineWidth = 2.6;
-    g.beginPath();
-    g.moveTo((px(23) + px(24)) / 2, (py(23) + py(24)) / 2);
-    g.lineTo((px(11) + px(12)) / 2, (py(11) + py(12)) / 2);
-    g.stroke();
-  }
-  const joints = S.mode === "FULL" ? [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 31, 32] : [0, 11, 12, 13, 14, 15, 16, 23, 24];
-  for (const i of joints) {
-    if (!vis(i)) continue;
-    g.fillStyle = "#07090f"; g.beginPath(); g.arc(px(i), py(i), 4.5, 0, 6.3); g.fill();
-    g.fillStyle = i % 2 ? "#34d399" : "#22d3ee"; g.beginPath(); g.arc(px(i), py(i), 3, 0, 6.3); g.fill();
-  }
-}
-
-function drawHandHUD(g, lms, isRight, flip, vr) {
-  const px = i => vr.ox + (flip ? 1 - lms[i].x : lms[i].x) * vr.rw;
-  const py = i => vr.oy + lms[i].y * vr.rh;
-  g.lineCap = "round";
-  g.strokeStyle = isRight ? "rgba(196,181,253,0.95)" : "rgba(252,211,77,0.95)";
-  g.lineWidth = 2;
-  g.beginPath();
-  for (const [a, b] of BONES.concat(PALM)) { g.moveTo(px(a), py(a)); g.lineTo(px(b), py(b)); }
-  g.stroke();
-  g.fillStyle = "#07090f";
-  for (let i = 0; i < 21; i++) { g.beginPath(); g.arc(px(i), py(i), i % 4 === 0 ? 3 : 2.2, 0, 6.3); g.fill(); }
-}
-
-function drawFaceHUD(g, lms, flip, vr) {
-  g.fillStyle = "rgba(125,211,252,0.85)";
-  for (let i = 0; i < lms.length; i += 4) {
-    const p = lms[i];
-    g.fillRect(vr.ox + (flip ? 1 - p.x : p.x) * vr.rw - 0.9, vr.oy + p.y * vr.rh - 0.9, 1.8, 1.8);
-  }
-}
-
-// ======================================================================= MediaPipe Trackers
-let vision = null, visionFiles = null;
-const trackers = { pose: null, face: null, hand: null };
-const loading = { pose: null, face: null, hand: null };
-
-async function ensureVision() {
-  if (!vision) {
-    vision = await import(MP + "/vision_bundle.mjs");
-    visionFiles = await vision.FilesetResolver.forVisionTasks(MP + "/wasm");
-  }
-}
-
-async function createTracker(kind) {
-  await ensureVision();
-  const opts = {
-    pose: d => ({ baseOptions: { modelAssetPath: POSE_MODELS[S.poseModel] || POSE_MODELS.lite, delegate: d }, runningMode: "VIDEO", numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5 }),
-    face: d => ({ baseOptions: { modelAssetPath: FACE_MODEL, delegate: d }, runningMode: "VIDEO", numFaces: 1, minFaceDetectionConfidence: 0.3, minFacePresenceConfidence: 0.3, minTrackingConfidence: 0.3, outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true }),
-    hand: d => ({ baseOptions: { modelAssetPath: HAND_MODEL, delegate: d }, runningMode: "VIDEO", numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5 }),
-  }[kind];
-  const cls = { pose: vision.PoseLandmarker, face: vision.FaceLandmarker, hand: vision.HandLandmarker }[kind];
-  try {
-    return await cls.createFromOptions(visionFiles, opts("GPU"));
-  } catch (e) {
-    return await cls.createFromOptions(visionFiles, opts("CPU"));
-  }
-}
-
-function needTracker(kind) {
+function needKind(kind) {
   if (kind === "pose") return S.trackBody;
-  if (kind === "face") return S.trackFace;
-  return S.trackHands;
+  if (kind === "hand") return S.trackHands;
+  return S.trackFace;
+}
+const modelFor = kind => (kind === "pose" ? MODEL_URL["pose_" + S.poseModel] : MODEL_URL[kind]);
+
+function workerEngine(kind, model) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try { w = new Worker("worker.js"); } catch (e) { reject(e); return; }
+    let pending = null, id = 0, closed = false;
+    const fail = err => {
+      clearTimeout(timer);
+      closed = true;
+      w.terminate();
+      if (pending) { pending.rej(err); pending = null; }
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(new Error("worker init timeout")), 90000);
+    w.onerror = e => { e.preventDefault(); fail(new Error(e.message || "worker failed")); };
+    w.onmessage = e => {
+      const m = e.data;
+      if (m.type === "ready") {
+        clearTimeout(timer);
+        resolve({
+          kind, model, where: "worker", delegate: m.delegate,
+          async detect(bitmap, ts) {
+            if (closed) { bitmap.close(); throw new Error("closed"); }
+            return new Promise((res, rej) => {
+              pending = { res, rej };
+              w.postMessage({ type: "detect", id: ++id, bitmap, ts }, [bitmap]);
+            });
+          },
+          close() {
+            closed = true;
+            if (pending) { pending.rej(new Error("closed")); pending = null; }
+            w.postMessage({ type: "close" });
+            setTimeout(() => w.terminate(), 1000);
+          },
+        });
+      } else if (m.type === "error") {
+        fail(new Error(m.message));
+      } else if (m.type === "result" && pending) {
+        const p = pending;
+        pending = null;
+        if (m.error) p.rej(new Error(m.error)); else p.res({ data: m.data, ms: m.ms });
+      }
+    };
+    w.postMessage({ type: "init", kind, model, gpuOnly: true });
+  });
 }
 
-async function ensureTrackers() {
+let visionMain = null, visionFiles = null;
+async function mainEngine(kind, model) {
+  if (!visionMain) {
+    visionMain = await import(MP + "/vision_bundle.mjs");
+    visionFiles = await visionMain.FilesetResolver.forVisionTasks(MP + "/wasm");
+  }
+  const cls = { pose: visionMain.PoseLandmarker, hand: visionMain.HandLandmarker, face: visionMain.FaceLandmarker }[kind];
+  let task, delegate = "GPU";
+  try {
+    task = await cls.createFromOptions(visionFiles, MocapPack.taskOptions(kind, model, "GPU"));
+  } catch (e) {
+    delegate = "CPU";
+    task = await cls.createFromOptions(visionFiles, MocapPack.taskOptions(kind, model, "CPU"));
+  }
+  return {
+    kind, model, where: "main", delegate,
+    async detect(bitmap, ts) {
+      const t0 = performance.now();
+      try {
+        return { data: MocapPack.pack[kind](task.detectForVideo(bitmap, ts)), ms: performance.now() - t0 };
+      } finally {
+        bitmap.close();
+      }
+    },
+    close() { try { task.close(); } catch (e) { /* ignore */ } },
+  };
+}
+
+async function ensureEngines() {
   const jobs = [];
-  for (const kind of ["pose", "face", "hand"]) {
-    if (!needTracker(kind) || trackers[kind] || loading[kind]) continue;
-    setStatus("Loading " + { pose: "body", face: "face", hand: "hand" }[kind] + " AI model…");
-    loading[kind] = createTracker(kind)
-      .then(t => { trackers[kind] = t; })
-      .catch(e => setStatus("Could not load " + kind + " model: " + e.message, "bad"))
-      .finally(() => { loading[kind] = null; });
-    jobs.push(loading[kind]);
+  for (const kind of KINDS) {
+    const want = needKind(kind), model = modelFor(kind), cur = engines[kind];
+    if (cur && (!want || cur.model !== model)) { cur.close(); delete engines[kind]; }
+    if (!want || engines[kind] || loadingEng[kind]) continue;
+    loadingEng[kind] = (async () => {
+      setStatus("Loading " + KIND_LABEL[kind].toLowerCase() + " model…");
+      let eng = null;
+      if (S.engine !== "main" && typeof Worker !== "undefined" && typeof OffscreenCanvas !== "undefined") {
+        try { eng = await workerEngine(kind, model); } catch (e) { console.warn("[mocap] worker " + kind + " unavailable:", e.message); }
+      }
+      if (!eng) eng = await mainEngine(kind, model);
+      if (!needKind(kind) || modelFor(kind) !== model) { eng.close(); return; }
+      engines[kind] = eng;
+      renderEngineInfo();
+    })()
+      .catch(e => setStatus("Could not load " + KIND_LABEL[kind] + " model: " + e.message, "bad"))
+      .finally(() => { loadingEng[kind] = null; });
+    jobs.push(loadingEng[kind]);
   }
   await Promise.all(jobs);
 }
 
-function reloadPose() {
-  if (trackers.pose) { try { trackers.pose.close(); } catch (e) { /* ignore */ } }
-  trackers.pose = null;
-  if (sourceKind === "camera" || sourceKind === "video") ensureTrackers();
+function resetEngines() {
+  for (const k of KINDS) if (engines[k]) { engines[k].close(); delete engines[k]; }
+  if (sourceKind === "camera" || sourceKind === "video") ensureEngines();
 }
 
-// ======================================================================= Tracking Loop
-const found = { pose: false, face: false, hand: false };
-const ms = { pose: 0, face: 0, hand: 0, render: 0 };
-const last = { faceLms: null, faceT: 0, hands: [], sides: [], handT: 0, poseScr: null, poseT: 0 };
-const OFFS = { pose: 0, face: 1, hand: 2 };
-let procIdx = 0, lastTs = 0;
-let camFrames = 0, procFrames = 0, statAt = 0, lastPresented = -1, camFps = 0, trackFps = 0;
-let loopToken = 0;
-
-function shouldRun(kind) {
-  if (!trackers[kind] || !needTracker(kind)) return false;
-  if (S.profile === "quality") return true;
-  const searchEvery = S.profile === "speed" ? 4 : 3;
-  if (!found[kind]) return (procIdx + OFFS[kind]) % searchEvery === 0;
-  if (S.profile === "speed" && kind !== "pose" && S.trackFace && S.trackHands && found.face && found.hand)
-    return (procIdx % 2 === 0) === (kind === "face");
-  return true;
+function renderEngineInfo() {
+  const parts = KINDS.filter(k => engines[k]).map(k => KIND_LABEL[k] + " " + (engines[k].where === "worker" ? "worker" : "main") + "·" + engines[k].delegate);
+  $("engineInfo").textContent = parts.length ? parts.join("  ") : "–";
 }
-const r4 = v => Math.round(v * 10000) / 10000;
 
-function processFrame() {
-  if (video.readyState < 2 || video.videoWidth === 0) return;
-  const now = performance.now();
-  const ts = lastTs = Math.max(Math.round(now), lastTs + 1);
-  procIdx++; procFrames++;
+// MediaPipe needs strictly increasing timestamps per task.
+let lastTs = 0;
+function nextTs(want) {
+  lastTs = Math.max(lastTs + 1, Math.round(want !== undefined ? want : performance.now()));
+  return lastTs;
+}
 
-  // For video files, use video.currentTime in ms when playing so Blender realtime recording
-  // matches video playback timing accurately; otherwise monotonic performance.now().
-  const pktTime = sourceKind === "video" ? Math.round(video.currentTime * 1000) : Math.round(now);
-  const pkt = { type: "frame", t: pktTime, mode: S.mode };
-  if (pendingCalibrate) { pkt.calibrate = true; pendingCalibrate = false; }
-  let blendCount = 0;
+// Grab the current frame once per active model (cheap GPU-side copies). Once grabbed, the source
+// may move on (next seek / next camera frame) while the models are still working on this frame.
+async function grabFrame(src) {
+  const kinds = KINDS.filter(k => engines[k] && needKind(k))
+    .sort((a, b) => (engines[a].where === "worker" ? 0 : 1) - (engines[b].where === "worker" ? 0 : 1));
+  const bitmaps = await Promise.all(kinds.map(() => createImageBitmap(src)));
+  return { kinds, bitmaps };
+}
 
-  try {
-    if (shouldRun("pose")) {
-      const t0 = performance.now();
-      const pr = trackers.pose.detectForVideo(video, ts);
-      ms.pose = ms.pose * 0.85 + (performance.now() - t0) * 0.15;
-      const scr = pr.landmarks && pr.landmarks[0], wld = pr.worldLandmarks && pr.worldLandmarks[0];
-      found.pose = !!(scr && wld);
-      if (found.pose) {
-        last.poseScr = scr; last.poseT = now;
-        const w = new Array(99), s = new Array(99), v = new Array(33);
-        for (let i = 0; i < 33; i++) {
-          const pw = wld[i], ps = scr[i];
-          w[i * 3] = r4(pw.x); w[i * 3 + 1] = r4(pw.y); w[i * 3 + 2] = r4(pw.z);
-          s[i * 3] = r4(ps.x); s[i * 3 + 1] = r4(ps.y); s[i * 3 + 2] = r4(ps.z);
-          const inFrame = ps.x > 0.02 && ps.x < 0.98 && ps.y > 0.02 && ps.y < 0.98;
-          v[i] = inFrame ? Math.round((ps.visibility === undefined ? 1 : ps.visibility) * 100) / 100 : 0;
-        }
-        pkt.pose = { w, s, v, has_face: S.trackFace && found.face };
-      }
+async function runFrame(grab, ts) {
+  const { kinds, bitmaps } = grab;
+  const t0 = performance.now();
+  const settled = await Promise.allSettled(kinds.map((k, i) => {
+    const eng = engines[k];
+    if (!eng) { bitmaps[i].close(); return Promise.reject(new Error("closed")); }
+    return eng.detect(bitmaps[i], ts);
+  }));
+  ms.frame = ms.frame * 0.85 + (performance.now() - t0) * 0.15;
+  const res = { pose: null, hands: null, face: null, ran: new Set(kinds) };
+  settled.forEach((r, i) => {
+    const k = kinds[i];
+    if (r.status !== "fulfilled") { if (r.reason && r.reason.message !== "closed") console.warn("[mocap]", k, r.reason); return; }
+    ms[k] = ms[k] * 0.85 + r.value.ms * 0.15;
+    if (k === "pose") res.pose = r.value.data;
+    else if (k === "hand") res.hands = r.value.data;
+    else res.face = r.value.data;
+  });
+  return res;
+}
+
+// ======================================================================= Packet building
+// MediaPipe's metric "world" hand landmarks are reliable for large hands, but for small / distant
+// hands (full-body shots) they hallucinate depth and over-curl fingers by 30-50 deg. The image-space
+// landmarks (x, y + relative z) are measured, so small hands blend toward them, rescaled to metric.
+function handPoints(h, vw, vh) {
+  const span = Math.hypot((h.scr[27] - h.scr[0]) * vw, (h.scr[28] - h.scr[1]) * vh);   // wrist -> middle MCP, px
+  const wt = Math.max(0, Math.min(1, (span - 40) / 100));
+  const out = new Array(63);
+  if (wt >= 1) { for (let j = 0; j < 63; j++) out[j] = r4(h.wld[j]); return out; }
+  const img = new Float32Array(63);
+  for (let j = 0; j < 21; j++) { img[j * 3] = h.scr[j * 3] * vw; img[j * 3 + 1] = h.scr[j * 3 + 1] * vh; img[j * 3 + 2] = h.scr[j * 3 + 2] * vw; }
+  const len = (a, i, k) => Math.hypot(a[k * 3] - a[i * 3], a[k * 3 + 1] - a[i * 3 + 1], a[k * 3 + 2] - a[i * 3 + 2]);
+  const sc = len(h.wld, 0, 9) / Math.max(1e-6, len(img, 0, 9));
+  for (let j = 0; j < 21; j++) for (let c = 0; c < 3; c++) {
+    const im = (img[j * 3 + c] - img[c]) * sc + h.wld[c];
+    out[j * 3 + c] = r4(h.wld[j * 3 + c] * wt + im * (1 - wt));
+  }
+  return out;
+}
+
+function buildPacket(res, t, vw, vh) {
+  const pkt = { type: "frame", t, mode: S.mode };
+  const pose = res.pose;
+  if (pose && S.trackBody) {
+    const w = new Array(99), s = new Array(99), v = new Array(33);
+    for (let i = 0; i < 33; i++) {
+      w[i * 3] = r4(pose.wld[i * 3]); w[i * 3 + 1] = r4(pose.wld[i * 3 + 1]); w[i * 3 + 2] = r4(pose.wld[i * 3 + 2]);
+      const x = pose.scr[i * 4], y = pose.scr[i * 4 + 1];
+      s[i * 3] = r4(x); s[i * 3 + 1] = r4(y); s[i * 3 + 2] = r4(pose.scr[i * 4 + 2]);
+      v[i] = (x > 0.01 && x < 0.99 && y > 0.01 && y < 0.99) ? Math.round(pose.scr[i * 4 + 3] * 100) / 100 : 0;
     }
-
-    if (shouldRun("face")) {
-      const t0 = performance.now();
-      const fr = trackers.face.detectForVideo(video, ts);
-      ms.face = ms.face * 0.85 + (performance.now() - t0) * 0.15;
-      const lms = fr.faceLandmarks && fr.faceLandmarks[0];
-      const mat = fr.facialTransformationMatrixes && fr.facialTransformationMatrixes[0];
-      found.face = !!(lms && mat);
-      if (found.face) {
-        last.faceLms = lms; last.faceT = now;
-        let b = null;
-        const bs = fr.faceBlendshapes && fr.faceBlendshapes[0];
-        if (bs && bs.categories) {
-          b = {};
-          for (const c of bs.categories) {
-            if (c.categoryName === "_neutral") continue;
-            b[c.categoryName] = Math.round(c.score * 1000) / 1000;
-            blendCount++;
-          }
-        }
-        pkt.face = { m: Array.from(mat.data), b };
-      } else if (now - last.faceT > 250) {
-        last.faceLms = null;
-      }
-    } else if (!S.trackFace) {
-      last.faceLms = null;
-    }
-
-    if (shouldRun("hand")) {
-      const t0 = performance.now();
-      const hr = trackers.hand.detectForVideo(video, ts);
-      ms.hand = ms.hand * 0.85 + (performance.now() - t0) * 0.15;
-      const hands = hr.landmarks || [], wHands = hr.worldLandmarks || hands;
-      const hd = hr.handedness || hr.handednesses || [];
-      found.hand = hands.length > 0;
-      last.hands = hands; last.handT = now;
-
-      // Determine anatomical side ("L" or "R") for each detected hand.
-      // When body pose is active and fresh, pair hand wrists directly against body wrists (15=L, 16=R)
-      // so edge-on / small hands in full-body shots never swap Left and Right!
-      const ps = (now - last.poseT < 300) ? last.poseScr : null;
-      const keys = hands.map((h, i) => (hd[i] && hd[i][0] && hd[i][0].categoryName === "Left") ? "R" : "L");
-      if (ps && ps[15] && ps[16] && (ps[15].visibility ?? 1) > 0.35 && (ps[16].visibility ?? 1) > 0.35) {
-        const d2 = (a, b) => (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
-        if (hands.length === 1) {
-          keys[0] = d2(hands[0][0], ps[15]) <= d2(hands[0][0], ps[16]) ? "L" : "R";
-        } else if (hands.length >= 2) {
-          const costLR = d2(hands[0][0], ps[15]) + d2(hands[1][0], ps[16]);
-          const costRL = d2(hands[0][0], ps[16]) + d2(hands[1][0], ps[15]);
-          keys[0] = costLR <= costRL ? "L" : "R";
+    pkt.pose = { w, s, v, has_face: !!(res.face && S.trackFace) };
+  }
+  if (res.face && S.trackFace) {
+    const b = {};
+    res.face.names.forEach((n, i) => { b[n] = Math.round(res.face.scores[i] * 1000) / 1000; });
+    pkt.face = { m: res.face.m, b };
+  }
+  const hands = res.hands;
+  if (hands && hands.length && S.trackHands) {
+    // MediaPipe labels assume a mirrored image; the raw (unmirrored) frame is tracked, so "Left" = subject's right.
+    const keys = hands.map(h => (h.label === "Left" ? "R" : "L"));
+    if (pose) {
+      const vis = i => pose.scr[i * 4 + 3];
+      if (vis(15) > 0.3 && vis(16) > 0.3) {
+        const d2 = (h, i) => (h.scr[0] - pose.scr[i * 4]) ** 2 + (h.scr[1] - pose.scr[i * 4 + 1]) ** 2;
+        if (hands.length === 1) keys[0] = d2(hands[0], 15) <= d2(hands[0], 16) ? "L" : "R";
+        else {
+          const lr = d2(hands[0], 15) + d2(hands[1], 16), rl = d2(hands[0], 16) + d2(hands[1], 15);
+          keys[0] = lr <= rl ? "L" : "R";
           keys[1] = keys[0] === "L" ? "R" : "L";
         }
       }
-      last.sides = keys.map(k => k === "R");
-
-      if (found.hand && S.trackHands) {
-        const map = {}, hs = {};
-        for (let i = 0; i < hands.length; i++) {
-          let key = keys[i];
-          if (key in map) key = key === "L" ? "R" : "L";
-          const src = wHands[i] || hands[i], flat = new Array(63);
-          for (let j = 0; j < 21; j++) {
-            flat[j * 3] = r4(src[j].x); flat[j * 3 + 1] = r4(src[j].y); flat[j * 3 + 2] = r4(src[j].z);
-          }
-          map[key] = flat;
-          const h = hands[i];
-          hs[key] = [r4(h[0].x), r4(h[0].y), r4(Math.hypot(h[9].x - h[0].x, h[9].y - h[0].y))];
-        }
-        pkt.hands = map; pkt.hs = hs;
-      }
     }
-  } catch (e) {
-    setStatus("Tracker error: " + e.message, "bad");
-    return;
+    const map = {}, hs = {};
+    hands.forEach((h, i) => {
+      let key = keys[i];
+      if (key in map) key = key === "L" ? "R" : "L";
+      map[key] = handPoints(h, vw || 1280, vh || 720);
+      hs[key] = [r4(h.scr[0]), r4(h.scr[1]), r4(Math.hypot(h.scr[27] - h.scr[0], h.scr[28] - h.scr[1]))];
+      h.side = key;
+    });
+    pkt.hands = map;
+    pkt.hs = hs;
   }
-
-  if (pkt.pose || pkt.face || pkt.hands || pkt.calibrate) sendToBlender(pkt);
-
-  const parts = [];
-  if (found.pose && S.trackBody) parts.push(S.mode === "FULL" ? "Full Body" : "Upper Body");
-  if (found.face && S.trackFace) parts.push("Face (" + (blendCount || 52) + ")");
-  if (found.hand && S.trackHands) parts.push("Hands ×" + last.hands.length);
-  const prefix = sourceKind === "video" ? "Video Live Capture · " : "Streaming ";
-  sayStatus(
-    parts.length ? prefix + S.mode + " · " + parts.join(" + ") : "No subject detected in frame.",
-    parts.length ? "ok" : "bad"
-  );
-
-  const t0 = performance.now();
-  renderFrame(now);
-  ms.render = ms.render * 0.85 + (performance.now() - t0) * 0.15;
+  return pkt;
 }
 
-let said = "";
-function sayStatus(t, c) { if (said !== t) { said = t; setStatus(t, c); } }
+// ======================================================================= HUD
+let W = 640, H = 480;
+const view = { pose: null, hands: [], face: null };
+const HAND_LINKS = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]];
+const UPPER = [[11, 12], [11, 23], [12, 24], [23, 24], [11, 13], [13, 15], [12, 14], [14, 16], [15, 19], [16, 20], [15, 17], [16, 18]];
+const LOWER = [[23, 25], [25, 27], [27, 29], [29, 31], [27, 31], [24, 26], [26, 28], [28, 30], [30, 32], [28, 32]];
 
-function renderFrame(now) {
-  const flip = sourceKind === "camera" && facingMode === "user";
-  const fresh = (t, max) => now - t < max;
-  const poseScr = fresh(last.poseT, 250) && S.trackBody ? last.poseScr : null;
-  const faceLms = fresh(last.faceT, 250) && S.trackFace ? last.faceLms : null;
-  const hands = fresh(last.handT, 250) ? last.hands : [];
-  const sides = last.sides;
+function resize() {
+  const r = stage.getBoundingClientRect();
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  W = Math.max(2, Math.round(r.width));
+  H = Math.max(2, Math.round(r.height));
+  hud.width = Math.round(W * dpr);
+  hud.height = Math.round(H * dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+new ResizeObserver(resize).observe(stage);
 
-  const hasL = hands.some((h, i) => !sides[i]), hasR = hands.some((h, i) => sides[i]);
-  $("chipBody").classList.toggle("on", !!poseScr);
-  $("chipFace").classList.toggle("on", !!faceLms);
-  $("chipHandL").classList.toggle("on", hasL && S.trackHands);
-  $("chipHandR").classList.toggle("on", hasR && S.trackHands);
+function videoRect() {
+  if (sourceKind === "demo") return { ox: 0, oy: 0, rw: W, rh: H };
+  const vw = video.videoWidth || W, vh = video.videoHeight || H, va = vw / vh;
+  if (va > W / H) { const rh = W / va; return { ox: 0, oy: (H - rh) / 2, rw: W, rh }; }
+  const rw = H * va;
+  return { ox: (W - rw) / 2, oy: 0, rw, rh: H };
+}
 
-  hudCtx.clearRect(0, 0, W, H);
+function renderHUD() {
+  g.clearRect(0, 0, W, H);
+  $("chipBody").classList.toggle("on", !!view.pose);
+  $("chipFace").classList.toggle("on", !!view.face);
+  $("chipHandL").classList.toggle("on", view.hands.some(h => h.side === "L"));
+  $("chipHandR").classList.toggle("on", view.hands.some(h => h.side === "R"));
   if (S.overlay === "none") return;
-  const vr = sourceKind === "demo" ? { ox: 0, oy: 0, rw: W, rh: H } : getVideoRect();
-  if (poseScr) drawBodyHUD(hudCtx, poseScr, flip, vr);
-  if (S.overlay === "all") {
-    if (S.trackHands) hands.forEach((h, i) => drawHandHUD(hudCtx, h, sides[i], flip, vr));
-    if (faceLms) drawFaceHUD(hudCtx, faceLms, flip, vr);
+  const r = videoRect(), flip = sourceKind === "camera" && facingMode === "user";
+  const X = x => r.ox + (flip ? 1 - x : x) * r.rw, Y = y => r.oy + y * r.rh;
+  g.lineCap = g.lineJoin = "round";
+  const p = view.pose;
+  if (p) {
+    const ok = i => p[i * 4 + 3] > 0.5;
+    g.strokeStyle = "#e8ecf1";
+    g.lineWidth = 2.5;
+    g.beginPath();
+    for (const [a, b] of S.mode === "FULL" ? UPPER.concat(LOWER) : UPPER) {
+      if (!ok(a) || !ok(b)) continue;
+      g.moveTo(X(p[a * 4]), Y(p[a * 4 + 1]));
+      g.lineTo(X(p[b * 4]), Y(p[b * 4 + 1]));
+    }
+    g.stroke();
+    for (let i = 11; i < 33; i++) {
+      if (!ok(i) || (S.mode !== "FULL" && i > 24)) continue;
+      g.fillStyle = i % 2 ? "#4f8cff" : "#f2b33d";      // odd = subject's left
+      g.beginPath(); g.arc(X(p[i * 4]), Y(p[i * 4 + 1]), 3.5, 0, 6.283); g.fill();
+    }
+  }
+  if (S.overlay !== "all") return;
+  for (const h of view.hands) {
+    const s = h.scr;
+    g.strokeStyle = h.side === "L" ? "#4f8cff" : "#f2b33d";
+    g.lineWidth = 1.8;
+    g.beginPath();
+    for (const [a, b] of HAND_LINKS) { g.moveTo(X(s[a * 3]), Y(s[a * 3 + 1])); g.lineTo(X(s[b * 3]), Y(s[b * 3 + 1])); }
+    g.stroke();
+  }
+  if (view.face) {
+    g.fillStyle = "rgba(232,236,241,0.75)";
+    const f = view.face;
+    for (let i = 0; i < f.length; i += 6) g.fillRect(X(f[i]) - 0.8, Y(f[i + 1]) - 0.8, 1.6, 1.6);
   }
 }
 
-function updateStats(now) {
-  if (now - statAt < 1000) return;
-  const dt = (now - statAt) / 1000;
-  camFps = Math.round(camFrames / dt);
-  trackFps = Math.round(procFrames / dt);
-  camFrames = 0; procFrames = 0; statAt = now;
-  $("fpsbadge").textContent = trackFps;
-  $("statCam").textContent = camFps || "–";
-  $("statTrack").textContent = trackFps;
-  const set = (bar, val, v) => {
-    const pct = Math.min(100, v / 33.3 * 100);
-    $(bar).style.width = pct + "%";
-    $(bar).classList.toggle("slow", v > 16.7);
-    $(val).textContent = v ? v.toFixed(1) + " ms" : "–";
-  };
-  set("barPose", "valPose", trackers.pose && S.trackBody ? ms.pose : 0);
-  set("barFace", "valFace", trackers.face && S.trackFace ? ms.face : 0);
-  set("barHand", "valHand", trackers.hand && S.trackHands ? ms.hand : 0);
-  set("barRender", "valRender", ms.render);
+// ======================================================================= Frame processing
+let sourceKind = null, facingMode = "user", videoURL = null, loopToken = 0, busy = false;
+let inFrames = 0, trackFrames = 0, statAt = performance.now();
+
+async function processFrame(src, t, extra, tsWant, afterGrab) {
+  const grab = await grabFrame(src);
+  if (afterGrab) afterGrab();
+  const res = await runFrame(grab, nextTs(tsWant));
+  const pkt = buildPacket(res, t, src.videoWidth, src.videoHeight);
+  if (extra) Object.assign(pkt, extra);
+  if (pendingCalibrate) { pkt.calibrate = true; pendingCalibrate = false; }
+  trackFrames++;
+  view.pose = res.ran.has("pose") ? (res.pose ? res.pose.scr : null) : null;
+  view.hands = res.ran.has("hand") ? (res.hands || []) : [];
+  view.face = res.ran.has("face") && res.face ? res.face.pts : null;
+  renderHUD();
+  const parts = [];
+  if (pkt.pose) parts.push(S.mode === "FULL" ? "Full body" : "Upper body");
+  if (pkt.hands) parts.push("Hands " + Object.keys(pkt.hands).sort().join("+"));
+  if (pkt.face) parts.push("Face");
+  if (!exact.running) setStatus(parts.length ? "Tracking " + parts.join(" · ") : "No subject in frame", parts.length ? "ok" : "bad");
+  return pkt;
 }
 
-function startVideoLoop() {
-  const token = ++loopToken;
-  lastPresented = -1;
-  statAt = performance.now();
+function liveTick(t) {
+  if (busy || exact.running) return;
+  busy = true;
+  processFrame(video, t)
+    .then(pkt => { if (pkt.pose || pkt.face || pkt.hands || pkt.calibrate) send(pkt); })
+    .catch(e => setStatus("Tracker error: " + e.message, "bad"))
+    .finally(() => { busy = false; });
+}
 
+const vfps = { samples: [], lastPF: null, lastMT: null };
+function noteVideoFrame(meta) {
+  if (vfps.lastPF !== null && meta.presentedFrames - vfps.lastPF === 1 && meta.mediaTime > vfps.lastMT) {
+    vfps.samples.push(meta.mediaTime - vfps.lastMT);
+    if (vfps.samples.length > 90) vfps.samples.shift();
+  }
+  vfps.lastPF = meta.presentedFrames;
+  vfps.lastMT = meta.mediaTime;
+}
+
+function startLiveLoop() {
+  const token = ++loopToken;
+  let lastPF = -1;
   if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
     const onFrame = (now, meta) => {
       if (token !== loopToken) return;
-      if (meta && typeof meta.presentedFrames === "number") {
-        if (lastPresented >= 0) camFrames += Math.max(1, meta.presentedFrames - lastPresented);
-        lastPresented = meta.presentedFrames;
-      } else {
-        camFrames++;
-      }
-      if (sourceKind === "camera" || sourceKind === "video") processFrame();
-      updateStats(performance.now());
       video.requestVideoFrameCallback(onFrame);
+      if (lastPF >= 0 && meta.presentedFrames > lastPF) inFrames += meta.presentedFrames - lastPF; else inFrames++;
+      lastPF = meta.presentedFrames;
+      if (sourceKind === "video") noteVideoFrame(meta);
+      if (sourceKind === "camera") liveTick(Math.round(performance.now()));
+      else if (sourceKind === "video") liveTick(Math.round(meta.mediaTime * 1000));
     };
     video.requestVideoFrameCallback(onFrame);
   } else {
@@ -572,38 +487,50 @@ function startVideoLoop() {
     const tick = () => {
       if (token !== loopToken) return;
       requestAnimationFrame(tick);
-      if ((sourceKind !== "camera" && sourceKind !== "video") || video.readyState < 2 || video.currentTime === lastVT) return;
+      if (video.readyState < 2 || video.currentTime === lastVT) return;
       lastVT = video.currentTime;
-      camFrames++;
-      processFrame();
-      updateStats(performance.now());
+      inFrames++;
+      liveTick(sourceKind === "video" ? Math.round(video.currentTime * 1000) : Math.round(performance.now()));
     };
     tick();
   }
 }
 
-// ======================================================================= Source Switching & Cleanup
-function stopCurrentSource() {
-  loopToken++;
-  autoStopRecOnVideoEnd = false;
-  if (video.srcObject) {
-    for (const tr of video.srcObject.getTracks()) tr.stop();
-    video.srcObject = null;
+setInterval(() => {
+  const now = performance.now(), dt = (now - statAt) / 1000;
+  const inFps = Math.round(inFrames / dt), trFps = Math.round(trackFrames / dt);
+  inFrames = 0; trackFrames = 0; statAt = now;
+  $("fps").textContent = trFps;
+  $("sIn").textContent = sourceKind ? inFps : "–";
+  $("sTrack").textContent = sourceKind ? trFps : "–";
+  $("sFrame").textContent = ms.frame ? ms.frame.toFixed(1) : "–";
+  for (const k of KINDS) {
+    const on = engines[k] && needKind(k) && sourceKind && sourceKind !== "demo";
+    const v = on ? ms[k] : 0;
+    $("m_" + k).style.width = Math.min(100, (v / 40) * 100) + "%";
+    $("v_" + k).textContent = on ? v.toFixed(1) + " ms" : "–";
   }
+}, 1000);
+
+// ======================================================================= Sources
+function stopSource() {
+  loopToken++;
+  exact.cancel = true;
+  if (video.srcObject) { for (const tr of video.srcObject.getTracks()) tr.stop(); video.srcObject = null; }
   video.pause();
   video.removeAttribute("src");
   video.load();
-  if (videoObjectURL) {
-    URL.revokeObjectURL(videoObjectURL);
-    videoObjectURL = null;
-  }
+  if (videoURL) { URL.revokeObjectURL(videoURL); videoURL = null; }
   $("videoBar").hidden = true;
-  $("sourceBadge").classList.add("hidden");
-  hudCtx.clearRect(0, 0, W, H);
+  $("srcBadge").hidden = true;
+  view.pose = null; view.hands = []; view.face = null;
+  g.clearRect(0, 0, W, H);
   sourceKind = null;
 }
 
-// ======================================================================= Camera Source
+function showIntro(on) { $("intro").hidden = !on; }
+function setSourceButtons(disabled) { for (const b of $$("[data-src]")) b.disabled = disabled; }
+
 let wakeLock = null;
 async function keepAwake() {
   try { if ("wakeLock" in navigator && document.visibilityState === "visible") wakeLock = await navigator.wakeLock.request("screen"); } catch (e) { /* ignore */ }
@@ -611,196 +538,173 @@ async function keepAwake() {
 document.addEventListener("visibilitychange", () => { if (sourceKind && document.visibilityState === "visible") keepAwake(); });
 
 async function startCamera(mode) {
-  stopCurrentSource();
+  stopSource();
   facingMode = mode || "user";
   stage.style.setProperty("--flip", facingMode === "user" ? "-1" : "1");
-  for (const id of ["start", "startRear", "startVideo", "startDemo"]) $(id).disabled = true;
-  let step = "camera";
+  setSourceButtons(true);
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
-      throw new Error("Camera API requires HTTPS. Open the https:// link shown in Blender's Mocap panel.");
+      throw new Error("camera needs HTTPS: open the https:// address shown in Blender's Mocap panel");
     setStatus("Requesting camera…");
     const res = { "480": [640, 480], "720": [1280, 720], "1080": [1920, 1080] }[S.camRes] || [1280, 720];
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: facingMode }, width: { ideal: res[0] }, height: { ideal: res[1] }, frameRate: { ideal: parseInt(S.camFps, 10) || 30 } },
       audio: false,
+      video: { facingMode: { ideal: facingMode }, width: { ideal: res[0] }, height: { ideal: res[1] }, frameRate: { ideal: parseInt(S.camFps, 10) || 30 } },
     });
     video.srcObject = stream;
     video.loop = false;
-    video.playbackRate = 1.0;
     await video.play();
-    if (video.videoWidth && video.videoHeight) stage.style.setProperty("--ar", (video.videoWidth / video.videoHeight).toFixed(4));
-    $("intro").hidden = true;
-    $("sourceBadge").textContent = facingMode === "user" ? "LIVE · FRONT CAM" : "LIVE · REAR CAM";
-    $("sourceBadge").classList.remove("hidden");
+    if (video.videoWidth) stage.style.setProperty("--ar", (video.videoWidth / video.videoHeight).toFixed(4));
+    showIntro(false);
+    $("srcBadge").textContent = facingMode === "user" ? "Front camera" : "Rear camera";
+    $("srcBadge").hidden = false;
     sourceKind = "camera";
-    step = "AI models";
     keepAwake();
     resize();
-    await ensureTrackers();
-    startVideoLoop();
-    for (const id of ["start", "startRear", "startVideo", "startDemo"]) $(id).disabled = false;
+    await ensureEngines();
+    startLiveLoop();
   } catch (err) {
     sourceKind = null;
-    for (const id of ["start", "startRear", "startVideo", "startDemo"]) $(id).disabled = false;
-    $("intro").hidden = false;
-    setStatus("Could not start " + step + ": " + (err && err.message ? err.message : String(err)), "bad");
+    showIntro(true);
+    setStatus("Could not start camera: " + (err && err.message ? err.message : err), "bad");
+  } finally {
+    setSourceButtons(false);
   }
 }
 
-$("start").onclick = () => startCamera("user");
-$("startRear").onclick = () => { setCaptureMode("FULL", true); startCamera("environment"); };
+// ---------------------------------------------------------------- video files
+const fmt = sec => (!isFinite(sec) || sec < 0) ? "0:00" : Math.floor(sec / 60) + ":" + String(Math.floor(sec % 60)).padStart(2, "0");
+let seeking = false;
 
-// ======================================================================= Video File Live Capture
-function fmtTime(sec) {
-  if (!isFinite(sec) || sec < 0) return "0:00";
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return m + ":" + (s < 10 ? "0" : "") + s;
-}
-
-function updateVideoTransportUI() {
+function updateTransport() {
   if (sourceKind !== "video") return;
-  $("vPlayBtn").textContent = video.paused ? "Play" : "Pause";
-  const dur = video.duration || 0;
-  $("vTimeCur").textContent = fmtTime(video.currentTime);
-  $("vTimeDur").textContent = fmtTime(dur);
-  if (!isSeeking && dur > 0) {
-    $("vSeek").max = dur.toFixed(2);
-    $("vSeek").value = video.currentTime.toFixed(2);
-  }
+  $("vPlay").textContent = video.paused ? "Play" : "Pause";
+  $("vCur").textContent = fmt(video.currentTime);
+  $("vDur").textContent = fmt(video.duration);
+  if (!seeking && video.duration > 0) { $("vSeek").max = video.duration; $("vSeek").value = video.currentTime; }
+  const f = currentVideoFps();
+  $("vFpsInfo").textContent = f ? f.toFixed(f % 1 ? 3 : 0) + " fps" : "measuring fps…";
 }
 
-function toggleVideoPlay() {
-  if (sourceKind !== "video") return;
-  if (video.paused) video.play().catch(() => {});
-  else video.pause();
-  updateVideoTransportUI();
-}
-
-async function startVideoFile(file) {
+async function startVideo(file) {
   if (!file) return;
-  stopCurrentSource();
-  stage.style.setProperty("--flip", "1");   // never horizontally mirror uploaded videos
-
-  // Default Mirror OFF for pre-recorded videos so character matches video actor directly
-  if (S.mirror) {
-    S.mirror = false;
-    save();
-    syncUI();
+  stopSource();
+  stage.style.setProperty("--flip", "1");
+  if (S.mirror) {   // recorded footage is not a mirror: the character should match the actor directly
+    S.mirror = false; save(); syncUI();
     localChangeAt = performance.now();
-    sendToBlender({ type: "cmd", cmd: "set_mirror", on: false });
+    send({ type: "cmd", cmd: "set_mirror", on: false });
   }
-
-  videoObjectURL = URL.createObjectURL(file);
-  video.src = videoObjectURL;
+  vfps.samples = []; vfps.lastPF = null;
+  videoURL = URL.createObjectURL(file);
+  video.src = videoURL;
   video.loop = $("vLoop").checked;
-  video.playbackRate = parseFloat($("vSpeed").value) || 1.0;
-
-  setStatus("Loading video: " + file.name + "…");
-  await new Promise((resolve, reject) => {
-    const onMeta = () => { cleanup(); resolve(); };
-    const onErr = () => { cleanup(); reject(new Error("Unsupported or unreadable video format")); };
-    const cleanup = () => {
-      video.removeEventListener("loadedmetadata", onMeta);
-      video.removeEventListener("error", onErr);
-    };
-    video.addEventListener("loadedmetadata", onMeta);
-    video.addEventListener("error", onErr);
-  }).catch(err => {
+  video.playbackRate = parseFloat($("vSpeed").value) || 1;
+  setStatus("Loading " + file.name + "…");
+  try {
+    await new Promise((res, rej) => {
+      video.onloadeddata = () => res();
+      video.onerror = () => rej(new Error("unsupported or unreadable video"));
+    });
+  } catch (err) {
     setStatus(err.message, "bad");
-    stopCurrentSource();
-    $("intro").hidden = false;
-    throw err;
-  });
-
-  if (video.videoWidth && video.videoHeight) {
-    stage.style.setProperty("--ar", (video.videoWidth / video.videoHeight).toFixed(4));
+    stopSource();
+    showIntro(true);
+    return;
+  } finally {
+    video.onloadeddata = video.onerror = null;
   }
-  $("intro").hidden = true;
+  if (video.videoWidth) stage.style.setProperty("--ar", (video.videoWidth / video.videoHeight).toFixed(4));
+  showIntro(false);
   $("videoBar").hidden = false;
-  $("sourceBadge").textContent = "VIDEO · " + file.name.slice(0, 26);
-  $("sourceBadge").classList.remove("hidden");
+  $("srcBadge").textContent = file.name.length > 28 ? file.name.slice(0, 26) + "…" : file.name;
+  $("srcBadge").hidden = false;
   sourceKind = "video";
   resize();
-  await ensureTrackers();
-  startVideoLoop();
+  await ensureEngines();
+  startLiveLoop();
   await video.play().catch(() => {});
-  updateVideoTransportUI();
-  setStatus("Live capturing video: " + file.name, "ok");
+  updateTransport();
 }
 
-$("startVideo").onclick = () => $("videoFileInput").click();
-$("vChangeBtn").onclick = () => $("videoFileInput").click();
-$("vToCamBtn").onclick = () => startCamera("user");
-$("videoFileInput").onchange = e => {
-  const f = e.target.files && e.target.files[0];
-  e.target.value = "";
-  if (f) startVideoFile(f).catch(() => {});
-};
+const COMMON_FPS = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120];
+function currentVideoFps() {
+  if (S.videoFps !== "auto") return parseFloat(S.videoFps);
+  if (vfps.samples.length < 8) return null;
+  const s = vfps.samples.slice().sort((a, b) => a - b);
+  const f = 1 / s[s.length >> 1];
+  const snap = COMMON_FPS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a));
+  return Math.abs(snap - f) / f < 0.02 ? snap : Math.round(f * 100) / 100;
+}
 
-$("vPlayBtn").onclick = toggleVideoPlay;
-$("vRestartBtn").onclick = () => {
-  if (sourceKind !== "video") return;
-  video.currentTime = 0;
-  if (video.paused) video.play().catch(() => {});
-  updateVideoTransportUI();
-};
-$("vSpeed").onchange = e => { video.playbackRate = parseFloat(e.target.value) || 1.0; };
-$("vLoop").onchange = e => { video.loop = e.target.checked; };
-$("vSeek").oninput = () => {
-  isSeeking = true;
-  video.currentTime = parseFloat($("vSeek").value) || 0;
-  updateVideoTransportUI();
-};
-$("vSeek").onchange = () => {
-  isSeeking = false;
-  if (sourceKind === "video" && video.paused) {
-    // Capture the newly scrubbed frame immediately into Blender!
-    requestAnimationFrame(() => processFrame());
-  }
-};
-$("vRecTakeBtn").onclick = async () => {
-  if (sourceKind !== "video") return;
-  video.pause();
-  video.loop = false;
-  $("vLoop").checked = false;
-  video.currentTime = 0;
-  sendToBlender({ type: "cmd", cmd: "new_take" });
-  autoStopRecOnVideoEnd = true;
-  sendToBlender({ type: "cmd", cmd: "record_set", on: true });
-  setStatus("Recording video to new Blender take…", "ok");
+async function measureVideoFps() {
+  let f = currentVideoFps();
+  if (f) return f;
+  const wasPaused = video.paused, t0 = video.currentTime;
+  video.muted = true;
   await video.play().catch(() => {});
-  updateVideoTransportUI();
-};
+  const until = performance.now() + 2500;
+  while (!(f = currentVideoFps()) && performance.now() < until) await sleep(50);
+  if (wasPaused) video.pause();
+  video.currentTime = t0;
+  return f || 30;
+}
 
-video.addEventListener("timeupdate", updateVideoTransportUI);
-video.addEventListener("play", updateVideoTransportUI);
-video.addEventListener("pause", updateVideoTransportUI);
-video.addEventListener("ended", () => {
-  updateVideoTransportUI();
-  if (autoStopRecOnVideoEnd) {
-    autoStopRecOnVideoEnd = false;
-    sendToBlender({ type: "cmd", cmd: "record_set", on: false });
-    setStatus("Video capture finished — take saved in Blender!", "ok");
+function seekTo(t) {
+  return new Promise(resolve => {
+    let done = false;
+    const fin = () => { if (done) return; done = true; video.removeEventListener("seeked", fin); resolve(); };
+    video.addEventListener("seeked", fin);
+    setTimeout(fin, 2000);
+    video.currentTime = t;
+  });
+}
+
+// Frame-exact capture: step through every source frame, track it once, send with its exact time.
+const exact = { running: false, cancel: false };
+async function exactCapture(record) {
+  if (sourceKind !== "video" || exact.running) return;
+  await ensureEngines();
+  const fps = await measureVideoFps();
+  const total = Math.max(1, Math.floor(video.duration * fps + 1e-6));
+  exact.running = true;
+  exact.cancel = false;
+  busy = false;
+  video.pause();
+  $("vExact").hidden = true; $("vCancel").hidden = false;
+  document.body.classList.add("capturing");
+  const tsBase = lastTs + 1000;
+  if (record) {
+    await sendReliable({ type: "cmd", cmd: "new_take" });
+    await sendReliable({ type: "cmd", cmd: "record_set", on: true });
   }
-});
+  const t0 = performance.now();
+  const frameTime = k => Math.min(video.duration - 1e-3, (k + 0.5) / fps);
+  let i = 0, nextSeek = seekTo(frameTime(0));
+  for (; i < total && !exact.cancel; i++) {
+    await nextSeek;
+    if (exact.cancel) break;
+    const t = Math.round((i * 1000) / fps);
+    // the next frame decodes while the models track this one
+    const pkt = await processFrame(video, t, { src_fps: fps, exact: true }, tsBase + (i * 1000) / fps,
+      () => { nextSeek = i + 1 < total ? seekTo(frameTime(i + 1)) : Promise.resolve(); });
+    if (!(await sendReliable(pkt))) break;
+    const rate = (i + 1) / ((performance.now() - t0) / 1000);
+    $("progress").style.width = ((i + 1) / total) * 100 + "%";
+    setStatus("Frame-exact capture: frame " + (i + 1) + " / " + total + " · " + rate.toFixed(1) + " frames/s", "ok");
+    updateTransport();
+  }
+  const cancelled = exact.cancel;
+  exact.cancel = false;
+  if (record) await sendReliable({ type: "cmd", cmd: "record_set", on: false });
+  exact.running = false;
+  $("vExact").hidden = false; $("vCancel").hidden = true;
+  $("progress").style.width = "0%";
+  document.body.classList.remove("capturing");
+  setStatus((cancelled ? "Capture stopped at frame " : "Captured all ") + i + " frames at " + fps + " fps" + (record ? " into a new Blender take." : "."), cancelled ? "" : "ok");
+}
 
-// Drag & Drop video support onto the stage
-let dragDepth = 0;
-stage.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; $("dropOverlay").hidden = false; });
-stage.addEventListener("dragover", e => { e.preventDefault(); });
-stage.addEventListener("dragleave", e => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) $("dropOverlay").hidden = true; });
-stage.addEventListener("drop", e => {
-  e.preventDefault();
-  dragDepth = 0;
-  $("dropOverlay").hidden = true;
-  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (f && f.type.startsWith("video/")) startVideoFile(f).catch(() => {});
-  else if (f) setStatus("Please drop a video file (MP4, WebM, MOV).", "bad");
-});
-
-// ======================================================================= Demo Actor
+// ---------------------------------------------------------------- demo actor
 function demoHand(side, t, phase) {
   const s = side === "L" ? 1 : -1, pts = [], curl = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * 2.6 + phase));
   pts.push([0, 0, 0]);
@@ -814,26 +718,24 @@ function demoHand(side, t, phase) {
 }
 
 function startDemo() {
-  stopCurrentSource();
-  $("intro").hidden = true;
-  $("sourceBadge").textContent = "DEMO ACTOR";
-  $("sourceBadge").classList.remove("hidden");
+  stopSource();
+  showIntro(false);
+  $("srcBadge").textContent = "Demo actor";
+  $("srcBadge").hidden = false;
   sourceKind = "demo";
   const token = ++loopToken;
-  statAt = performance.now();
-  setStatus("Demo actor streaming " + S.mode + " to Blender.", "ok");
-
+  setStatus("Demo actor streaming " + S.mode + " to Blender", "ok");
   const tick = () => {
     if (token !== loopToken || sourceKind !== "demo") return;
     requestAnimationFrame(tick);
     const now = performance.now(), t = now / 1000;
     const pkt = { type: "frame", t: Math.round(now), mode: S.mode };
-    const poseScr = new Array(33), w = new Array(99).fill(0), s = new Array(99).fill(0.5), v = new Array(33).fill(0.99);
+    const scr = new Float32Array(33 * 4), w = new Array(99).fill(0), s = new Array(99).fill(0.5), v = new Array(33).fill(0.99);
     const setP = (i, x, y, z) => {
       w[i * 3] = x; w[i * 3 + 1] = y; w[i * 3 + 2] = z;
       const sx = 0.5 + x * 0.42, sy = 0.54 + y * 0.42;
       s[i * 3] = sx; s[i * 3 + 1] = sy;
-      poseScr[i] = { x: sx, y: sy, z, visibility: 0.99 };
+      scr[i * 4] = sx; scr[i * 4 + 1] = sy; scr[i * 4 + 3] = 0.99;
     };
     for (let i = 0; i < 33; i++) setP(i, 0, 0, 0);
     const sw = 0.07 * Math.sin(t * 1.3);
@@ -849,38 +751,155 @@ function startDemo() {
     if (S.trackFace) {
       const hy = 0.35 * Math.sin(t * 0.8), hx = -0.05 + 0.1 * Math.sin(t * 1.4), hz = 0.04 * Math.cos(t);
       const cy = Math.cos(hy), sy = Math.sin(hy), cx = Math.cos(hx), sx = Math.sin(hx), cz = Math.cos(hz), sz = Math.sin(hz);
-      const r00 = cy * cz + sy * sx * sz, r01 = -cy * sz + sy * sx * cz, r02 = sy * cx;
-      const r10 = cx * sz, r11 = cx * cz, r12 = -sx;
-      const r20 = -sy * cz + cy * sx * sz, r21 = sy * sz + cy * sx * cz, r22 = cy * cx;
       pkt.face = {
-        m: [r00, r10, r20, 0, r01, r11, r21, 0, r02, r12, r22, 0, 0, 0, -46, 1],
-        b: { jawOpen: 0.35 + 0.35 * Math.sin(t * 2.4), mouthSmileLeft: 0.4, mouthSmileRight: 0.4, eyeBlinkLeft: (t % 4) < 0.15 ? 1 : 0, eyeBlinkRight: (t % 4) < 0.15 ? 1 : 0, browInnerUp: 0.3 + 0.3 * Math.sin(t * 1.9) }
+        m: [cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz, 0, -cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz, 0, sy * cx, -sx, cy * cx, 0, 0, 0, -46, 1],
+        b: { jawOpen: 0.35 + 0.35 * Math.sin(t * 2.4), mouthSmileLeft: 0.4, mouthSmileRight: 0.4, eyeBlinkLeft: (t % 4) < 0.15 ? 1 : 0, eyeBlinkRight: (t % 4) < 0.15 ? 1 : 0, browInnerUp: 0.3 + 0.3 * Math.sin(t * 1.9) },
       };
     }
-    const hudHands = [], hudSides = [];
+    const hudHands = [];
     if (S.trackHands) {
       const hands = {}, hs = {};
       for (const [side, phase, wx, wy] of [["L", 0, 0.68 + 0.05 * Math.sin(t), 0.42], ["R", 1.2, 0.32 + 0.05 * Math.cos(t), 0.46]]) {
         const pts = demoHand(side, t, phase);
         hands[side] = pts.flat().map(r4);
         hs[side] = [wx, wy, 0.1];
-        hudHands.push(pts.map(p => ({ x: wx + p[0] * 2.2 * H / W, y: wy + p[1] * 2.2 + 0.08, z: p[2] })));
-        hudSides.push(side === "R");
+        const sc = new Float32Array(63);
+        pts.forEach((q, j) => { sc[j * 3] = wx + q[0] * 2.2 * H / W; sc[j * 3 + 1] = wy + q[1] * 2.2 + 0.08; });
+        hudHands.push({ scr: sc, side });
       }
       pkt.hands = hands; pkt.hs = hs;
     }
-    sendToBlender(pkt);
-    last.poseScr = S.trackBody ? poseScr : null; last.poseT = now;
-    last.hands = hudHands; last.sides = hudSides; last.handT = now;
-    last.faceLms = null;
-    procFrames++; camFrames++;
-    renderFrame(now);
-    updateStats(now);
+    if (pendingCalibrate) { pkt.calibrate = true; pendingCalibrate = false; }
+    send(pkt);
+    view.pose = S.trackBody ? scr : null; view.hands = hudHands; view.face = null;
+    inFrames++; trackFrames++;
+    renderHUD();
   };
   tick();
 }
 
-$("startDemo").onclick = startDemo;
-if (location.hash === "#demo") startDemo();
+// ======================================================================= UI wiring
+function setMode(mode, notify = true) {
+  S.mode = mode;
+  S.trackFace = mode !== "HANDS";
+  S.trackHands = mode !== "FACE";
+  S.trackBody = mode === "FULL" || mode === "UPPER";
+  save(); syncUI();
+  if (notify) { localChangeAt = performance.now(); send({ type: "cmd", cmd: "set_mode", mode }); }
+  if (sourceKind === "camera" || sourceKind === "video") ensureEngines();
+}
 
+function syncUI() {
+  for (const b of $$("#modes button")) b.classList.toggle("on", b.dataset.mode === S.mode);
+  $("T_body").checked = S.trackBody;
+  $("T_hands").checked = S.trackHands;
+  $("T_face").checked = S.trackFace;
+  $("T_mirror").checked = S.mirror;
+  for (const id of ["poseModel", "camRes", "camFps", "overlay", "engine", "videoFps"]) $(id).value = S[id];
+  $("recCountdown").value = String(S.recCountdown);
+}
+
+function countdown(sec, done) {
+  const el = $("countdown");
+  if (sec <= 0) { done(); return; }
+  el.hidden = false;
+  el.textContent = sec;
+  const iv = setInterval(() => {
+    sec--;
+    if (sec > 0) el.textContent = sec;
+    else { clearInterval(iv); el.hidden = true; done(); }
+  }, 1000);
+}
+
+const ACTIONS = {
+  calib: () => countdown(sourceKind === "camera" ? 3 : 0, () => {
+    pendingCalibrate = true;
+    send({ type: "cmd", cmd: "calibrate" });
+    setStatus("Calibrated: the current pose is the neutral pose", "ok");
+  }),
+  rec: () => {
+    if (blender.rec) send({ type: "cmd", cmd: "record_set", on: false });
+    else countdown(S.recCountdown, () => send({ type: "cmd", cmd: "record_set", on: true }));
+  },
+  take: () => send({ type: "cmd", cmd: "new_take" }),
+  reset: () => send({ type: "cmd", cmd: "reset_pose" }),
+  flip: () => startCamera(sourceKind === "camera" && facingMode === "user" ? "environment" : "user"),
+  full: () => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  },
+};
+for (const b of $$("[data-act]")) b.addEventListener("click", () => ACTIONS[b.dataset.act]());
+
+const SOURCES = {
+  front: () => startCamera("user"),
+  rear: () => startCamera("environment"),
+  video: () => $("file").click(),
+  demo: startDemo,
+};
+for (const b of $$("[data-src]")) b.addEventListener("click", () => SOURCES[b.dataset.src]());
+
+for (const b of $$("#modes button")) b.onclick = () => setMode(b.dataset.mode, true);
+const onTrackToggle = (key, id) => { $(id).onchange = e => { S[key] = e.target.checked; save(); if (sourceKind === "camera" || sourceKind === "video") ensureEngines(); }; };
+onTrackToggle("trackBody", "T_body");
+onTrackToggle("trackHands", "T_hands");
+onTrackToggle("trackFace", "T_face");
+$("T_mirror").onchange = e => {
+  S.mirror = e.target.checked; save();
+  localChangeAt = performance.now();
+  send({ type: "cmd", cmd: "set_mirror", on: S.mirror });
+};
+$("poseModel").onchange = e => { S.poseModel = e.target.value; save(); if (sourceKind === "camera" || sourceKind === "video") ensureEngines(); };
+$("engine").onchange = e => { S.engine = e.target.value; save(); resetEngines(); };
+$("camRes").onchange = e => { S.camRes = e.target.value; save(); if (sourceKind === "camera") startCamera(facingMode); };
+$("camFps").onchange = e => { S.camFps = e.target.value; save(); if (sourceKind === "camera") startCamera(facingMode); };
+$("overlay").onchange = e => { S.overlay = e.target.value; save(); renderHUD(); };
+$("videoFps").onchange = e => { S.videoFps = e.target.value; save(); updateTransport(); };
+$("recCountdown").onchange = e => { S.recCountdown = parseInt(e.target.value, 10) || 0; save(); };
+
+$("file").onchange = e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (f) startVideo(f);
+};
+$("vPlay").onclick = () => { if (exact.running) return; if (video.paused) video.play().catch(() => {}); else video.pause(); updateTransport(); };
+$("vRestart").onclick = () => { if (exact.running) return; video.currentTime = 0; video.play().catch(() => {}); };
+$("vSpeed").onchange = e => { video.playbackRate = parseFloat(e.target.value) || 1; };
+$("vLoop").onchange = e => { video.loop = e.target.checked; };
+$("vSeek").oninput = () => { if (exact.running) return; seeking = true; video.currentTime = parseFloat($("vSeek").value) || 0; updateTransport(); };
+$("vSeek").onchange = () => { seeking = false; };
+$("vExact").onclick = () => exactCapture(true);
+$("vCancel").onclick = () => { exact.cancel = true; };
+$("vChange").onclick = () => $("file").click();
+for (const ev of ["timeupdate", "play", "pause", "loadedmetadata"]) video.addEventListener(ev, updateTransport);
+
+window.addEventListener("keydown", e => {
+  if (e.target.closest && e.target.closest("input,select,textarea")) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "c") ACTIONS.calib();
+  else if (k === "r") ACTIONS.rec();
+  else if (k === "f") ACTIONS.full();
+  else if (k === "m") $("T_mirror").click();
+  else if (k === "h") { S.overlay = S.overlay === "none" ? "all" : "none"; save(); syncUI(); renderHUD(); }
+  else if (k === " " && sourceKind === "video") { e.preventDefault(); $("vPlay").click(); }
+  else if ("1234".includes(k) && k) setMode(["FULL", "UPPER", "HANDS", "FACE"][+k - 1], true);
+});
+
+let dragDepth = 0;
+stage.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; $("drop").hidden = false; });
+stage.addEventListener("dragover", e => e.preventDefault());
+stage.addEventListener("dragleave", e => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $("drop").hidden = true; });
+stage.addEventListener("drop", e => {
+  e.preventDefault();
+  dragDepth = 0;
+  $("drop").hidden = true;
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f && f.type.startsWith("video/")) startVideo(f);
+  else if (f) setStatus("Drop a video file (MP4, WebM, MOV)", "bad");
+});
+
+syncUI();
+resize();
 connectBlender();
+if (location.hash === "#demo") startDemo();
